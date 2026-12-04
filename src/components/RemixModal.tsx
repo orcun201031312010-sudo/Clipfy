@@ -2,6 +2,8 @@ import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ExternalLink,
+  FolderOpen,
   Loader2,
   Upload,
   Wand2,
@@ -13,6 +15,7 @@ import type {
   PublicUser,
   RemixJob,
 } from '../../shared/types';
+import { findRawFootageFolderMaterials } from '../../shared/engine';
 import { api } from '../lib/api';
 
 interface RemixModalProps {
@@ -75,6 +78,9 @@ export function RemixModal({
   }, [open, video]);
 
   if (!open || !video) return null;
+
+  // Unlocked Google Drive / Dropbox raw-footage links from the campaign's Provided Materials
+  const footageFolders = findRawFootageFolderMaterials(campaign.materials);
 
   async function handleUploadMp4(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -153,7 +159,7 @@ export function RemixModal({
         {resolving ? (
           <div className="p-5 rounded-xl bg-[#09090B] border border-[#27272A] flex items-center gap-3 text-xs text-[#A1A1AA]">
             <Loader2 className="w-4 h-4 animate-spin text-[#06B6D4]" />
-            Resolving direct .mp4 via Apify &amp; stream fallback (0 credits charged yet)...
+            Resolving direct .mp4 via free resolvers, Apify &amp; stream fallback (0 credits charged yet)...
           </div>
         ) : manualReason && !resolvedMp4Url ? (
           <div className="p-4 rounded-xl bg-[#F59E0B]/10 border border-[#F59E0B]/30 space-y-3">
@@ -161,6 +167,25 @@ export function RemixModal({
               <AlertTriangle className="w-4 h-4 text-[#F59E0B] shrink-0 mt-0.5" />
               <span>{manualReason}</span>
             </div>
+
+            {footageFolders.map((folder, idx) => (
+              <a
+                key={`${folder.id}_${idx}`}
+                href={folder.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center justify-center gap-2 px-3 py-2.5 rounded-lg bg-[#06B6D4]/10 hover:bg-[#06B6D4]/20 border border-[#06B6D4]/30 text-xs font-semibold text-[#06B6D4] transition-colors"
+              >
+                <FolderOpen className="w-4 h-4 shrink-0" />
+                <span className="truncate">
+                  {footageFolders.length === 1
+                    ? 'Open Campaign Raw Footage Folder'
+                    : `Open Campaign Raw Footage Folder (${folder.label})`}
+                </span>
+                <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+              </a>
+            ))}
+
             <label className="flex items-center justify-center gap-2 px-3 py-2.5 rounded-lg bg-[#18181B] hover:bg-[#27272A] border border-dashed border-[#27272A] text-xs font-medium text-[#FAFAFA] cursor-pointer">
               {uploading ? (
                 <Loader2 className="w-4 h-4 animate-spin text-[#06B6D4]" />
