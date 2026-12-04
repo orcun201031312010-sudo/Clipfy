@@ -7,6 +7,7 @@ import {
   Wand2,
 } from 'lucide-react';
 import type { Campaign, PublicUser, RemixJob } from '../../shared/types';
+import { cleanPhraseForCaption, selectApplicablePhrases } from '../../shared/engine';
 import { api } from '../lib/api';
 
 interface CrayoStudioTabProps {
@@ -81,7 +82,17 @@ export function CrayoStudioTab({
   }
 
   const previewHashtags = campaign.rules.mandatoryHashtags.join(' ');
-  const previewPhrase = campaign.rules.requiredPhrases[0]?.text || '';
+  // Product-scoped phrases only appear when the opening hook mentions that product
+  const applicablePhrases = selectApplicablePhrases(
+    campaign.rules.requiredPhrases,
+    customHook
+  );
+  const skippedPhraseCount =
+    campaign.rules.requiredPhrases.length - applicablePhrases.length;
+  const previewPhrase = applicablePhrases
+    .map((p) => cleanPhraseForCaption(p.text))
+    .filter(Boolean)
+    .join(' ');
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
@@ -263,7 +274,8 @@ export function CrayoStudioTab({
           <div className="flex items-center justify-between">
             <span>Required Phrases</span>
             <span className="font-mono-num text-[#FAFAFA]">
-              {campaign.rules.requiredPhrases.length} included
+              {applicablePhrases.length} included
+              {skippedPhraseCount > 0 ? ` · ${skippedPhraseCount} product-scoped skipped` : ''}
             </span>
           </div>
           <div className="flex items-center justify-between">
