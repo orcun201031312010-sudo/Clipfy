@@ -54,6 +54,13 @@ export interface RuleEntry {
   text: string;
   source: string;
   docUrl?: string;
+  /**
+   * Product-scoped rules (used by requiredPhrases). When non-empty, the rule only applies to
+   * videos whose caption/hashtags contain at least one of these keywords (compared in a
+   * lowercase, accent-free, alphanumeric-only form, e.g. "sharkcryoglow", "cryoglow").
+   * When empty or undefined the rule applies to every video in the campaign.
+   */
+  appliesWhenKeywords?: string[];
 }
 
 export interface BioUrlEntry {
