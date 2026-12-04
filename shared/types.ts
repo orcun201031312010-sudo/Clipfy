@@ -1,0 +1,219 @@
+export interface RemixDefaults {
+  aspectRatio: '9:16' | '1:1' | '16:9';
+  captionStyle: 'bold_hormozi' | 'clean_minimal' | 'neon_pop';
+  autoIncludeMandatoryHashtags: boolean;
+  autoIncludeRequiredCaption: boolean;
+}
+
+export interface User {
+  id: string;
+  email: string;
+  name: string;
+  passwordHash: string;
+  is_admin: boolean;
+  credits: number;
+  personalCrCookiesEncrypted?: string;
+  personalCrCookieSummary?: string;
+  personalCrStatus: 'not_connected' | 'connected' | 'expired';
+  crayoApiKeyEncrypted?: string;
+  crayoKeyMasked?: string;
+  crayoBaseUrl?: string;
+  remixDefaults: RemixDefaults;
+  createdAt: string;
+}
+
+export type PublicUser = Omit<
+  User,
+  'passwordHash' | 'personalCrCookiesEncrypted' | 'crayoApiKeyEncrypted'
+>;
+
+export interface SystemConfig {
+  youtubeApiKeyEncrypted?: string;
+  apifyApiTokenEncrypted?: string;
+  geminiApiKeyEncrypted?: string;
+  apifyMp4ActorId?: string;
+  botCookiesEncrypted?: string;
+  botCookieSummary?: string;
+  botStatus: 'not_configured' | 'active' | 'rejected' | 'expired';
+  botStatusMessage?: string;
+  auto_join_enabled: boolean;
+  lastBotJoinAt?: string;
+}
+
+export interface ProvidedMaterial {
+  id: string;
+  type: 'Doc' | 'Video' | 'Example Account' | 'Example Channel';
+  label: string;
+  url: string;
+  source: 'Campaign page' | 'Campaign page (after join)' | 'Google Doc';
+  docReadStatus?: 'read' | 'not_read' | 'pending';
+  docCharCount?: number;
+}
+
+export interface RuleEntry {
+  text: string;
+  source: string;
+  docUrl?: string;
+}
+
+export interface BioUrlEntry {
+  url: string;
+  source: string;
+  docUrl?: string;
+}
+
+export interface CampaignRules {
+  aiBanned: boolean;
+  aiBanReasons: string[];
+  mandatoryHashtags: string[];
+  requiredPhrases: RuleEntry[];
+  requiredBioUrls: BioUrlEntry[];
+  contentRules: RuleEntry[];
+  prohibitedContent: RuleEntry[];
+  otherRequirements: RuleEntry[];
+  minEngagementRate?: number;
+  minClipSeconds?: number;
+  maxClipSeconds?: number;
+  audienceGeoRequirement?: string;
+}
+
+export interface PlatformStats {
+  platform: 'TikTok' | 'YouTube Shorts' | 'Instagram Reels';
+  status: 'done' | 'blocked' | 'skipped';
+  foundCount: number;
+  matchedTagsDateCount: number;
+  passedFullBriefCount: number;
+  errorMessage?: string;
+}
+
+export interface CandidateVideo {
+  id: string;
+  campaignId: string;
+  platform: 'TikTok' | 'YouTube Shorts' | 'Instagram Reels';
+  authorHandle: string;
+  videoUrl: string;
+  directMp4Url?: string;
+  thumbnailUrl?: string;
+  caption: string;
+  hashtags: string[];
+  publishedAt: string;
+  views: number;
+  likes: number;
+  comments: number;
+  engagementRate: number;
+  verificationTier: 'full_brief_match' | 'tag_date_near_match' | 'rejected';
+  matchExplanation: string;
+  rejectionReason?: string;
+  isManualLink?: boolean;
+}
+
+export interface CampaignKPIs {
+  viewsToBeat5th: number;
+  medianViews: number;
+  bestVideoViews: number;
+  avgEngagement: number;
+}
+
+export interface Campaign {
+  id: string;
+  userId: string;
+  crCampaignId: string;
+  url: string;
+  title: string;
+  summary: string;
+  status: 'done' | 'partial' | 'running' | 'error';
+  startDate?: string;
+  startDateIsApprox: boolean;
+  endDate?: string;
+  materialsLocked: boolean;
+  diagnostics: string[];
+  rules: CampaignRules;
+  materials: ProvidedMaterial[];
+  platformStats: PlatformStats[];
+  videos: CandidateVideo[];
+  kpis: CampaignKPIs;
+  updatedAt: string;
+}
+
+export interface RemixJob {
+  id: string;
+  userId: string;
+  campaignId: string;
+  campaignTitle: string;
+  sourceVideoUrl: string;
+  resolvedMp4Url: string;
+  status: 'resolving_mp4' | 'queued' | 'rendering' | 'completed' | 'failed';
+  progress: number;
+  outputMp4Url?: string;
+  crayoAssetId?: string;
+  crayoProjectId?: string;
+  crayoExportId?: string;
+  crayoAutoClipId?: string;
+  crayoEditUrl?: string;
+  stageMessage?: string;
+  generatedCaption: string;
+  captionCompliant: boolean;
+  errorMessage?: string;
+  creditCharged: number;
+  createdAt: string;
+}
+
+export interface ActivityItem {
+  id: string;
+  userId: string;
+  type:
+    | 'auto_join'
+    | 'doc_extraction'
+    | 'video_scan'
+    | 'credit_charge'
+    | 'credit_refund'
+    | 'remix_complete'
+    | 'admin_adjustment'
+    | 'gemini_analysis';
+  title: string;
+  detail: string;
+  creditsDelta: number;
+  createdAt: string;
+}
+
+export interface PreflightCheckInput {
+  draftCaption: string;
+  bioUrl: string;
+  clipDurationSeconds: number;
+  usesOriginalFootageOnly: boolean;
+}
+
+export interface PreflightChecklistItem {
+  id: string;
+  label: string;
+  passed: boolean;
+  severity: 'pass' | 'fail' | 'warning';
+  detail: string;
+}
+
+export interface PreflightResult {
+  overallPassed: boolean;
+  scoreLabel: string;
+  items: PreflightChecklistItem[];
+  suggestedCompliantCaption: string;
+}
+
+export interface AdminOverview {
+  users: PublicUser[];
+  systemStatus: {
+    hasYoutubeKey: boolean;
+    youtubeKeyMasked?: string;
+    hasApifyToken: boolean;
+    apifyTokenMasked?: string;
+    hasGeminiKey: boolean;
+    geminiKeyMasked?: string;
+    apifyMp4ActorId?: string;
+    botStatus: SystemConfig['botStatus'];
+    botStatusMessage?: string;
+    botCookieSummary?: string;
+    auto_join_enabled: boolean;
+    lastBotJoinAt?: string;
+  };
+  totalCampaigns: number;
+  totalRemixJobs: number;
+}

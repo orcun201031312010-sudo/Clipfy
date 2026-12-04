@@ -1,0 +1,423 @@
+{
+  "users": [
+    {
+      "id": "usr_demo_admin",
+      "email": "admin@clipfy.studio",
+      "name": "Clipfy Admin",
+      "passwordHash": "",
+      "is_admin": true,
+      "credits": 100,
+      "personalCrStatus": "not_connected",
+      "remixDefaults": {
+        "aspectRatio": "9:16",
+        "captionStyle": "bold_hormozi",
+        "autoIncludeMandatoryHashtags": true,
+        "autoIncludeRequiredCaption": true
+      },
+      "createdAt": "2026-12-03T22:52:12.279Z"
+    }
+  ],
+  "systemConfig": {
+    "botStatus": "not_configured",
+    "auto_join_enabled": true
+  },
+  "campaigns": [
+    {
+      "id": "camp_usr_demo_segura",
+      "userId": "usr_demo_admin",
+      "crCampaignId": "tom-segura-preposterous",
+      "url": "https://contentrewards.com/c/campaigns/tom-segura-preposterous",
+      "title": "Tom Segura — Preposterous Clips Bounty",
+      "summary": "Clip high-retention standup and podcast moments from Tom Segura’s Preposterous special. Original creator footage only with Netflix CTA and mandatory hashtags.",
+      "status": "done",
+      "startDate": "2026-11-10",
+      "startDateIsApprox": false,
+      "endDate": "2026-12-30",
+      "materialsLocked": false,
+      "diagnostics": [
+        "Unlocked campaign materials via Read-Only brief + Google Doc export",
+        "Extracted 2 mandatory hashtags and Netflix CTA from brief document",
+        "Evaluated top 5 viral competitor clips sorted by descending views"
+      ],
+      "rules": {
+        "aiBanned": true,
+        "aiBanReasons": [
+          "Original Creator Footage Required (No AI Video or Generative AI Avatars)"
+        ],
+        "mandatoryHashtags": [
+          "#TomSegura",
+          "#Preposterous"
+        ],
+        "requiredPhrases": [
+          {
+            "text": "Watch the full special on Netflix",
+            "source": "Google Doc",
+            "docUrl": "https://docs.google.com/document/d/1ClipfyBriefSeguraDemo/edit"
+          }
+        ],
+        "requiredBioUrls": [
+          {
+            "url": "https://tomsegura.com/special",
+            "source": "Campaign page (after join)"
+          }
+        ],
+        "contentRules": [
+          {
+            "text": "Must be vertical 9:16 with bold readable captions and clean audio.",
+            "source": "Google Doc",
+            "docUrl": "https://docs.google.com/document/d/1ClipfyBriefSeguraDemo/edit"
+          },
+          {
+            "text": "Minimum 18 seconds and maximum 60 seconds runtime per clip.",
+            "source": "Google Doc",
+            "docUrl": "https://docs.google.com/document/d/1ClipfyBriefSeguraDemo/edit"
+          }
+        ],
+        "prohibitedContent": [
+          {
+            "text": "No generative AI video, deepfake voiceovers, or AI-synthesized reaction faces.",
+            "source": "Google Doc",
+            "docUrl": "https://docs.google.com/document/d/1ClipfyBriefSeguraDemo/edit"
+          },
+          {
+            "text": "Do not include slurs or gambling watermarks (\"stake\", \"roobet\").",
+            "source": "Campaign page (after join)"
+          }
+        ],
+        "otherRequirements": [
+          {
+            "text": "Target US/UK/CA English-speaking comedy audiences.",
+            "source": "Campaign page (after join)"
+          }
+        ],
+        "minClipSeconds": 18,
+        "maxClipSeconds": 60,
+        "audienceGeoRequirement": "US / UK / CA"
+      },
+      "materials": [
+        {
+          "id": "mat_segura_doc",
+          "type": "Doc",
+          "label": "Official Preposterous Clipping Brief",
+          "url": "https://docs.google.com/document/d/1ClipfyBriefSeguraDemo/edit",
+          "source": "Campaign page (after join)",
+          "docReadStatus": "read",
+          "docCharCount": 2840
+        },
+        {
+          "id": "mat_segura_drive",
+          "type": "Video",
+          "label": "Google Drive Raw Standup Cuts (4K)",
+          "url": "https://drive.google.com/drive/folders/1SeguraRawClips",
+          "source": "Campaign page (after join)"
+        },
+        {
+          "id": "mat_segura_tt",
+          "type": "Example Account",
+          "label": "@standupdaily.tv (TikTok)",
+          "url": "https://www.tiktok.com/@standupdaily.tv",
+          "source": "Google Doc"
+        },
+        {
+          "id": "mat_segura_yt",
+          "type": "Example Channel",
+          "label": "@ComedyVaultClips (YouTube)",
+          "url": "https://www.youtube.com/@ComedyVaultClips",
+          "source": "Google Doc"
+        }
+      ],
+      "platformStats": [
+        {
+          "platform": "TikTok",
+          "status": "done",
+          "foundCount": 2,
+          "matchedTagsDateCount": 2,
+          "passedFullBriefCount": 2
+        },
+        {
+          "platform": "YouTube Shorts",
+          "status": "done",
+          "foundCount": 2,
+          "matchedTagsDateCount": 2,
+          "passedFullBriefCount": 2
+        },
+        {
+          "platform": "Instagram Reels",
+          "status": "done",
+          "foundCount": 1,
+          "matchedTagsDateCount": 1,
+          "passedFullBriefCount": 0
+        }
+      ],
+      "videos": [
+        {
+          "id": "vid_camp_usr_demo_segura_1",
+          "campaignId": "camp_usr_demo_segura",
+          "platform": "YouTube Shorts",
+          "authorHandle": "@ComedyVaultClips",
+          "videoUrl": "https://www.youtube.com/shorts/dQw4w9WgXcQ",
+          "caption": "Tom Segura loses it talking about airport luggage fees — Watch the full special on Netflix #TomSegura #Preposterous",
+          "hashtags": [
+            "#TomSegura",
+            "#Preposterous"
+          ],
+          "publishedAt": "2026-11-18T14:30:00Z",
+          "views": 684200,
+          "likes": 49200,
+          "comments": 1420,
+          "engagementRate": 7.4,
+          "verificationTier": "full_brief_match",
+          "matchExplanation": "Matched all 2 mandatory hashtag(s) · Published 2026-11-18"
+        },
+        {
+          "id": "vid_camp_usr_demo_segura_2",
+          "campaignId": "camp_usr_demo_segura",
+          "platform": "TikTok",
+          "authorHandle": "@standupdaily.tv",
+          "videoUrl": "https://www.tiktok.com/@standupdaily.tv/video/743901223344",
+          "caption": "When your friend exaggerates every story — Watch the full special on Netflix #TomSegura #Preposterous",
+          "hashtags": [
+            "#TomSegura",
+            "#Preposterous"
+          ],
+          "publishedAt": "2026-11-20T18:10:00Z",
+          "views": 512900,
+          "likes": 41800,
+          "comments": 980,
+          "engagementRate": 8.34,
+          "verificationTier": "full_brief_match",
+          "matchExplanation": "Matched all 2 mandatory hashtag(s) · Published 2026-11-20"
+        },
+        {
+          "id": "vid_camp_usr_demo_segura_3",
+          "campaignId": "camp_usr_demo_segura",
+          "platform": "Instagram Reels",
+          "authorHandle": "@micdropmoments",
+          "videoUrl": "https://www.instagram.com/reel/DC9xYzAb123/",
+          "caption": "Tom Segura crowd work gone sideways #TomSegura",
+          "hashtags": [
+            "#TomSegura"
+          ],
+          "publishedAt": "2026-11-22T09:15:00Z",
+          "views": 348500,
+          "likes": 22100,
+          "comments": 615,
+          "engagementRate": 6.52,
+          "verificationTier": "tag_date_near_match",
+          "matchExplanation": "Near-match (Missing #preposterous)"
+        },
+        {
+          "id": "vid_camp_usr_demo_segura_4",
+          "campaignId": "camp_usr_demo_segura",
+          "platform": "YouTube Shorts",
+          "authorHandle": "@podcasthighlights",
+          "videoUrl": "https://www.youtube.com/shorts/9bZkp7q19f0",
+          "caption": "This 30 second bit had the whole theater crying — Watch the full special on Netflix #TomSegura #Preposterous",
+          "hashtags": [
+            "#TomSegura",
+            "#Preposterous"
+          ],
+          "publishedAt": "2026-11-24T21:00:00Z",
+          "views": 289400,
+          "likes": 19400,
+          "comments": 410,
+          "engagementRate": 6.85,
+          "verificationTier": "full_brief_match",
+          "matchExplanation": "Matched all 2 mandatory hashtag(s) · Published 2026-11-24"
+        },
+        {
+          "id": "vid_camp_usr_demo_segura_5",
+          "campaignId": "camp_usr_demo_segura",
+          "platform": "TikTok",
+          "authorHandle": "@late_night_cuts",
+          "videoUrl": "https://www.tiktok.com/@late_night_cuts/video/743911889900",
+          "caption": "Never tell Tom Segura about your diet — Watch the full special on Netflix #TomSegura #Preposterous",
+          "hashtags": [
+            "#TomSegura",
+            "#Preposterous"
+          ],
+          "publishedAt": "2026-11-25T16:40:00Z",
+          "views": 214700,
+          "likes": 16200,
+          "comments": 350,
+          "engagementRate": 7.71,
+          "verificationTier": "full_brief_match",
+          "matchExplanation": "Matched all 2 mandatory hashtag(s) · Published 2026-11-25"
+        }
+      ],
+      "kpis": {
+        "viewsToBeat5th": 214700,
+        "medianViews": 348500,
+        "bestVideoViews": 684200,
+        "avgEngagement": 7.36
+      },
+      "updatedAt": "2026-12-03T22:52:12.280Z"
+    },
+    {
+      "id": "camp_usr_demo_foltyn",
+      "userId": "usr_demo_admin",
+      "crCampaignId": "gta-6-x-foltyn",
+      "url": "https://contentrewards.com/c/campaigns/gta-6-x-foltyn",
+      "title": "GTA 6 x Foltyn Creator Clips",
+      "summary": "Hashtag-less gaming discovery campaign featuring Foltyn GTA 6 reactions and commentary. AI captions, hooks, and Crayo remixes permitted.",
+      "status": "done",
+      "startDate": "2026-11-15",
+      "startDateIsApprox": true,
+      "materialsLocked": false,
+      "diagnostics": [
+        "No mandatory hashtags declared — automatically built keyword queries (\"Foltyn GTA 6\", \"Foltyn\")",
+        "Evaluated 3 platforms ranked by descending views"
+      ],
+      "rules": {
+        "aiBanned": false,
+        "aiBanReasons": [],
+        "mandatoryHashtags": [],
+        "requiredPhrases": [],
+        "requiredBioUrls": [],
+        "contentRules": [
+          {
+            "text": "Focus on Foltyn GTA 6 trailer breakdowns, reactions, and high-energy gaming hooks.",
+            "source": "Campaign page"
+          },
+          {
+            "text": "Clip duration between 15s and 55s with dynamic animated subtitles.",
+            "source": "Campaign page"
+          }
+        ],
+        "prohibitedContent": [
+          {
+            "text": "No static unedited re-uploads or watermarked competitor logos (\"capcut watermark\").",
+            "source": "Campaign page"
+          }
+        ],
+        "otherRequirements": [],
+        "minClipSeconds": 15,
+        "maxClipSeconds": 55
+      },
+      "materials": [
+        {
+          "id": "mat_foltyn_yt",
+          "type": "Example Channel",
+          "label": "@FoltynClipsHD (YouTube)",
+          "url": "https://www.youtube.com/@FoltynClipsHD",
+          "source": "Campaign page"
+        },
+        {
+          "id": "mat_foltyn_dropbox",
+          "type": "Video",
+          "label": "Dropbox B-Roll & Stream VoDs",
+          "url": "https://www.dropbox.com/sh/foltyngta6/vods",
+          "source": "Campaign page"
+        }
+      ],
+      "platformStats": [
+        {
+          "platform": "TikTok",
+          "status": "done",
+          "foundCount": 1,
+          "matchedTagsDateCount": 1,
+          "passedFullBriefCount": 1
+        },
+        {
+          "platform": "YouTube Shorts",
+          "status": "done",
+          "foundCount": 1,
+          "matchedTagsDateCount": 1,
+          "passedFullBriefCount": 1
+        },
+        {
+          "platform": "Instagram Reels",
+          "status": "done",
+          "foundCount": 1,
+          "matchedTagsDateCount": 1,
+          "passedFullBriefCount": 1
+        }
+      ],
+      "videos": [
+        {
+          "id": "vid_camp_usr_demo_foltyn_1",
+          "campaignId": "camp_usr_demo_foltyn",
+          "platform": "YouTube Shorts",
+          "authorHandle": "@FoltynClipsHD",
+          "videoUrl": "https://www.youtube.com/shorts/3JZ_D3ELwOQ",
+          "caption": "Foltyn reacts to hidden GTA 6 map details you missed!",
+          "hashtags": [
+            "#GTA6",
+            "#Foltyn"
+          ],
+          "publishedAt": "2026-11-24T12:00:00Z",
+          "views": 492000,
+          "likes": 38100,
+          "comments": 890,
+          "engagementRate": 7.92,
+          "verificationTier": "full_brief_match",
+          "matchExplanation": "Matched brief keywords & publish window · Published 2026-11-24"
+        },
+        {
+          "id": "vid_camp_usr_demo_foltyn_2",
+          "campaignId": "camp_usr_demo_foltyn",
+          "platform": "TikTok",
+          "authorHandle": "@gta6insiderclips",
+          "videoUrl": "https://www.tiktok.com/@gta6insiderclips/video/743955443322",
+          "caption": "Foltyn breaks down the Vice City leak frame by frame",
+          "hashtags": [
+            "#GTA6"
+          ],
+          "publishedAt": "2026-11-26T15:20:00Z",
+          "views": 318400,
+          "likes": 24900,
+          "comments": 540,
+          "engagementRate": 7.99,
+          "verificationTier": "full_brief_match",
+          "matchExplanation": "Matched brief keywords & publish window · Published 2026-11-26"
+        },
+        {
+          "id": "vid_camp_usr_demo_foltyn_3",
+          "campaignId": "camp_usr_demo_foltyn",
+          "platform": "Instagram Reels",
+          "authorHandle": "@gamingcliphub",
+          "videoUrl": "https://www.instagram.com/reel/DD12AbCdEf/",
+          "caption": "Foltyn losing his mind over GTA 6 physics engine",
+          "hashtags": [
+            "#gaming"
+          ],
+          "publishedAt": "2026-11-27T19:45:00Z",
+          "views": 194000,
+          "likes": 12700,
+          "comments": 210,
+          "engagementRate": 6.65,
+          "verificationTier": "full_brief_match",
+          "matchExplanation": "Matched brief keywords & publish window · Published 2026-11-27"
+        }
+      ],
+      "kpis": {
+        "viewsToBeat5th": 194000,
+        "medianViews": 318400,
+        "bestVideoViews": 492000,
+        "avgEngagement": 7.52
+      },
+      "updatedAt": "2026-12-03T22:52:12.280Z"
+    }
+  ],
+  "remixJobs": [],
+  "activities": [
+    {
+      "userId": "usr_demo_admin",
+      "type": "admin_adjustment",
+      "title": "Instant Admin Demo Activated",
+      "detail": "Auto-assigned Admin privileges and 100 starting credits.",
+      "creditsDelta": 100,
+      "id": "act_1796338332282_v6kkjf",
+      "createdAt": "2026-12-03T22:52:12.282Z"
+    },
+    {
+      "userId": "usr_demo_admin",
+      "type": "video_scan",
+      "title": "Workspace Initialized with Reference Campaigns",
+      "detail": "Loaded Tom Segura — Preposterous and GTA 6 x Foltyn campaign briefs for immediate auditing.",
+      "creditsDelta": 0,
+      "id": "act_1796338332282_tm3x6k",
+      "createdAt": "2026-12-03T22:52:12.282Z"
+    }
+  ]
+}
