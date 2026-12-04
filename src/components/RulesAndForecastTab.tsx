@@ -134,6 +134,16 @@ export function RulesAndForecastTab({
                       <div className="text-[11px] text-[#71717A]">
                         Caption phrase · {phrase.source}
                       </div>
+                      {phrase.appliesWhenKeywords && phrase.appliesWhenKeywords.length > 0 ? (
+                        <div className="text-[11px] text-[#F59E0B] break-words">
+                          Product-scoped: only required on videos mentioning{' '}
+                          {phrase.appliesWhenKeywords.join(', ')}
+                        </div>
+                      ) : (
+                        <div className="text-[11px] text-[#71717A]">
+                          Applies to every video
+                        </div>
+                      )}
                     </div>
                     <button
                       type="button"
