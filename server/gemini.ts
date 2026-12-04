@@ -1,5 +1,6 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { Campaign, CampaignRules } from '../shared/types';
+import { buildAppliesWhenKeywords } from '../shared/engine';
 import { decryptSecret } from './vault';
 import { getDbSnapshot } from './db';
 
@@ -22,6 +23,41 @@ export function getGeminiClient(): GoogleGenAI {
   });
 }
 
+type ParsedPhrase = string | { text?: string; appliesWhenKeywords?: string[] };
+
+function normalizeGeminiPhrases(
+  phrases: ParsedPhrase[] | undefined,
+  sourceLabel: string,
+  docUrl?: string
+): CampaignRules['requiredPhrases'] {
+  const out: CampaignRules['requiredPhrases'] = [];
+  for (const entry of phrases || []) {
+    const text = (typeof entry === 'string' ? entry : entry?.text || '').trim();
+    if (text.length < 3) continue;
+
+    const rawKeywords =
+      typeof entry === 'object' && entry && Array.isArray(entry.appliesWhenKeywords)
+        ? entry.appliesWhenKeywords
+        : [];
+    // Normalize every keyword the same way the deterministic parser does ("Shark CryoGlow" -> sharkcryoglow, cryoglow)
+    const keywords = Array.from(
+      new Set(
+        rawKeywords
+          .filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+          .flatMap((k) => buildAppliesWhenKeywords(k))
+      )
+    );
+
+    out.push({
+      text,
+      source: sourceLabel,
+      docUrl,
+      ...(keywords.length > 0 ? { appliesWhenKeywords: keywords } : {}),
+    });
+  }
+  return out;
+}
+
 export async function extractCampaignRulesWithGemini(
   briefText: string,
   campaignTitle: string,
@@ -36,7 +72,11 @@ export async function extractCampaignRulesWithGemini(
       config: {
         thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
         systemInstruction:
-          'You are a strict campaign brief auditor for short-form video clippers. Extract only explicit rules present in the text. Never invent requirements.',
+          'You are a strict campaign brief auditor for short-form video clippers. Extract only explicit rules present in the text. Never invent requirements. ' +
+          'For requiredPhrases: return the exact phrase text WITHOUT surrounding quotes or guillemets and WITHOUT trailing wording such as "required in caption". ' +
+          'If a required phrase applies ONLY to specific products/topics (for example a line like "Shark CryoGlow : « Certifié Dispositif Médical (CE) » obligatoire dans la légende" or "For ProductX, include ..."), ' +
+          'list those product/topic names (or their hashtags) in appliesWhenKeywords. If the phrase applies to every video in the campaign, return an empty appliesWhenKeywords array. ' +
+          'Never apply a product-specific phrase to sibling products listed elsewhere in the same brief.',
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
@@ -55,7 +95,22 @@ export async function extractCampaignRulesWithGemini(
             },
             requiredPhrases: {
               type: Type.ARRAY,
-              items: { type: Type.STRING },
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  text: {
+                    type: Type.STRING,
+                    description: 'The exact required caption phrase, without quotes.',
+                  },
+                  appliesWhenKeywords: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
+                    description:
+                      'Product/topic names or hashtags this phrase is restricted to. Empty array when it applies to all videos.',
+                  },
+                },
+                required: ['text'],
+              },
             },
             requiredBioUrls: {
               type: Type.ARRAY,
@@ -95,7 +150,7 @@ export async function extractCampaignRulesWithGemini(
       aiBanned?: boolean;
       aiBanReasons?: string[];
       mandatoryHashtags?: string[];
-      requiredPhrases?: string[];
+      requiredPhrases?: ParsedPhrase[];
       requiredBioUrls?: string[];
       contentRules?: string[];
       prohibitedContent?: string[];
@@ -111,11 +166,7 @@ export async function extractCampaignRulesWithGemini(
       mandatoryHashtags: (parsed.mandatoryHashtags || []).map((t) =>
         t.startsWith('#') ? t : `#${t}`
       ),
-      requiredPhrases: (parsed.requiredPhrases || []).map((text) => ({
-        text,
-        source: sourceLabel,
-        docUrl,
-      })),
+      requiredPhrases: normalizeGeminiPhrases(parsed.requiredPhrases, sourceLabel, docUrl),
       requiredBioUrls: (parsed.requiredBioUrls || []).map((url) => ({
         url,
         source: sourceLabel,
@@ -201,7 +252,15 @@ export async function generateCopilotReply(params: {
 URL: ${campaign.url}
 AI BAN POLICY: ${campaign.rules.aiBanned ? `STRICTLY BANNED (${campaign.rules.aiBanReasons.join('; ')})` : 'AI Remixes Allowed'}
 MANDATORY HASHTAGS: ${campaign.rules.mandatoryHashtags.join(' ') || 'None'}
-REQUIRED CAPTION PHRASES: ${campaign.rules.requiredPhrases.map((p) => p.text).join(' | ') || 'None'}
+REQUIRED CAPTION PHRASES: ${
+        campaign.rules.requiredPhrases
+          .map((p) =>
+            p.appliesWhenKeywords && p.appliesWhenKeywords.length > 0
+              ? `${p.text} (ONLY for videos about: ${p.appliesWhenKeywords.join(', ')})`
+              : p.text
+          )
+          .join(' | ') || 'None'
+      }
 REQUIRED BIO URLS: ${campaign.rules.requiredBioUrls.map((b) => b.url).join(' | ') || 'None'}
 PROHIBITED CONTENT: ${campaign.rules.prohibitedContent.map((p) => p.text).join(' | ') || 'None'}
 CONTENT RULES: ${campaign.rules.contentRules.map((c) => c.text).join(' | ') || 'None'}
@@ -218,6 +277,7 @@ ${campaign.videos
   const primaryModel = highThinking ? 'gemini-4-hydrogen' : 'gemini-3.1-flash-lite';
   const systemInstruction = `You are the Clipfy AI Copilot for short-form video clippers working on contentrewards.com campaigns.
 Always ground your hooks, captions, and compliance guidance strictly in the active campaign's brief, prohibited topics, mandatory hashtags, and top-performing competitor hooks.
+Only include a product-specific required phrase in captions about the product(s) it is restricted to.
 Keep responses crisp, practical, and formatted for immediate copy-paste into TikTok, YouTube Shorts, or Instagram Reels.
 
 ${campaignContext}`;
