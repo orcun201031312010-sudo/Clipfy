@@ -2,13 +2,21 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type {
   ActivityItem,
+  BotSessionEntry,
   Campaign,
+  CreditLedgerEntry,
+  PublicBotSessionEntry,
   PublicUser,
+  PublishedClip,
   RemixJob,
   SystemConfig,
   User,
 } from '../shared/types';
-import { stableUrlHash, verifyAndRankVideos } from '../shared/engine';
+import {
+  calculateCampaignOpportunityScore,
+  stableUrlHash,
+  verifyAndRankVideos,
+} from '../shared/engine';
 
 export interface ClipfyDatabase {
   users: User[];
@@ -16,6 +24,8 @@ export interface ClipfyDatabase {
   campaigns: Campaign[];
   remixJobs: RemixJob[];
   activities: ActivityItem[];
+  creditLedger: CreditLedgerEntry[];
+  publishedClips: PublishedClip[];
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -30,10 +40,15 @@ const defaultDb = (): ClipfyDatabase => ({
   systemConfig: {
     botStatus: 'not_configured',
     auto_join_enabled: true,
+    botPool: [],
+    researchCooldownSeconds: 15,
+    telemetry: { geminiCalls: 0, crayoJobs: 0, cacheHits: 0 },
   },
   campaigns: [],
   remixJobs: [],
   activities: [],
+  creditLedger: [],
+  publishedClips: [],
 });
 
 function readDbFromDisk(): ClipfyDatabase {
@@ -47,7 +62,7 @@ function readDbFromDisk(): ClipfyDatabase {
     const parsed = JSON.parse(raw) as Partial<ClipfyDatabase>;
     const campaigns = Array.isArray(parsed.campaigns) ? parsed.campaigns : [];
 
-    // Re-key any legacy collided material/video IDs generated from URL prefix hex ('68747470733a')
+    // Re-key any legacy collided material/video IDs & backfill ROI fields safely
     for (const c of campaigns) {
       if (Array.isArray(c.materials)) {
         const seenMat = new Set<string>();
@@ -65,7 +80,12 @@ function readDbFromDisk(): ClipfyDatabase {
         const seenVid = new Set<string>();
         for (const v of c.videos) {
           if (v.id.includes('68747470733a') || seenVid.has(v.id)) {
-            const prefix = v.platform === 'TikTok' ? 'tt' : v.platform === 'Instagram Reels' ? 'ig' : 'yt';
+            const prefix =
+              v.platform === 'TikTok'
+                ? 'tt'
+                : v.platform === 'Instagram Reels'
+                ? 'ig'
+                : 'yt';
             v.id = `${prefix}_${stableUrlHash(v.videoUrl)}`;
           }
           if (seenVid.has(v.id)) {
@@ -74,22 +94,105 @@ function readDbFromDisk(): ClipfyDatabase {
           seenVid.add(v.id);
         }
       }
+      if (typeof c.viewsToBeatTop5 !== 'number') {
+        c.viewsToBeatTop5 = c.kpis?.viewsToBeat5th ?? 0;
+      }
+      if (typeof c.budgetRemaining !== 'number') {
+        c.budgetRemaining = 2500;
+      }
+      if (typeof c.budgetRemainingPercent !== 'number') {
+        c.budgetRemainingPercent = 65;
+      }
+      if (typeof c.cpmRate !== 'number') {
+        c.cpmRate = 1.5;
+      }
+      if (typeof c.maxPayoutPerClip !== 'number') {
+        c.maxPayoutPerClip = 500;
+      }
+      if (typeof c.opportunityScore !== 'number') {
+        c.opportunityScore = calculateCampaignOpportunityScore({
+          budgetRemaining: c.budgetRemaining,
+          budgetRemainingPercent: c.budgetRemainingPercent,
+          cpmRate: c.cpmRate,
+          viewsToBeatTop5: c.viewsToBeatTop5,
+          aiBanned: c.rules?.aiBanned,
+        });
+      }
+      if (!c.cachedAt) {
+        c.cachedAt = c.updatedAt;
+      }
     }
 
     const rawSys = parsed.systemConfig;
+    const rawPool: BotSessionEntry[] = Array.isArray(rawSys?.botPool)
+      ? rawSys.botPool.filter(
+          (b): b is BotSessionEntry =>
+            Boolean(b && typeof b === 'object' && typeof b.id === 'string' && b.cookiesEncrypted)
+        )
+      : [];
+
+    // Automatic backward-compatible migration: promote legacy botCookiesEncrypted as Bot #1
+    if (rawPool.length === 0 && rawSys?.botCookiesEncrypted) {
+      rawPool.push({
+        id: 'bot_legacy_1',
+        label: 'Primary Shared Bot',
+        cookiesEncrypted: rawSys.botCookiesEncrypted,
+        cookieSummary: rawSys.botCookieSummary || 'Migrated session',
+        status: rawSys.botStatus === 'active' ? 'active' : 'expired',
+        lastCheckedAt: rawSys.lastBotJoinAt,
+        lastError: rawSys.botStatus !== 'active' ? rawSys.botStatusMessage : undefined,
+        successCount: 0,
+      });
+    }
+
+    const activePoolBot = rawPool.find((b) => b.status === 'active');
+
     const systemConfig: SystemConfig = {
       ...(rawSys && typeof rawSys === 'object' ? rawSys : {}),
-      botStatus: rawSys?.botStatus || (rawSys?.botCookiesEncrypted ? 'active' : 'not_configured'),
+      botPool: rawPool,
+      botStatus:
+        activePoolBot
+          ? 'active'
+          : rawSys?.botStatus || (rawSys?.botCookiesEncrypted ? 'active' : 'not_configured'),
       auto_join_enabled:
         typeof rawSys?.auto_join_enabled === 'boolean' ? rawSys.auto_join_enabled : true,
+      researchCooldownSeconds:
+        typeof rawSys?.researchCooldownSeconds === 'number' &&
+        Number.isFinite(rawSys.researchCooldownSeconds)
+          ? Math.max(0, Math.min(300, rawSys.researchCooldownSeconds))
+          : 15,
+      telemetry: {
+        geminiCalls: Number(rawSys?.telemetry?.geminiCalls ?? 0) || 0,
+        crayoJobs: Number(rawSys?.telemetry?.crayoJobs ?? 0) || 0,
+        cacheHits: Number(rawSys?.telemetry?.cacheHits ?? 0) || 0,
+      },
     };
 
+    const rawUsers = Array.isArray(parsed.users) ? parsed.users : [];
+    const users = rawUsers
+      .filter(
+        (u): u is User =>
+          Boolean(u && typeof u === 'object' && typeof u.id === 'string' && u.id.trim())
+      )
+      .map((u) => ({
+        ...u,
+        isModerator: Boolean(u.isModerator),
+        channelKits: Array.isArray(u.channelKits) ? u.channelKits : [],
+        remixBlueprints: Array.isArray(u.remixBlueprints) ? u.remixBlueprints : [],
+        totalSpentCredits:
+          typeof u.totalSpentCredits === 'number' && Number.isFinite(u.totalSpentCredits)
+            ? u.totalSpentCredits
+            : 0,
+      }));
+
     return {
-      users: Array.isArray(parsed.users) ? parsed.users : [],
+      users,
       systemConfig,
       campaigns,
       remixJobs: Array.isArray(parsed.remixJobs) ? parsed.remixJobs : [],
       activities: Array.isArray(parsed.activities) ? parsed.activities : [],
+      creditLedger: Array.isArray(parsed.creditLedger) ? parsed.creditLedger : [],
+      publishedClips: Array.isArray(parsed.publishedClips) ? parsed.publishedClips : [],
     };
   } catch (err) {
     console.error('Failed to read clipfy-db.json:', err instanceof Error ? err.message : err);
@@ -117,13 +220,46 @@ export async function mutateDb<T>(mutator: (db: ClipfyDatabase) => Promise<T> | 
   return result;
 }
 
+export const DEFAULT_REMIX_DEFAULTS = {
+  aspectRatio: '9:16' as const,
+  captionStyle: 'bold_hormozi' as const,
+  autoIncludeMandatoryHashtags: true,
+  autoIncludeRequiredCaption: true,
+};
+
 export function toPublicUser(user: User): PublicUser {
+  if (!user || typeof user.id !== 'string' || !user.id.trim()) {
+    throw new Error('User record is missing a valid id.');
+  }
   const {
     passwordHash: _ph,
     personalCrCookiesEncrypted: _cr,
     crayoApiKeyEncrypted: _ck,
     ...rest
   } = user;
+  return {
+    ...rest,
+    credits: typeof rest.credits === 'number' && Number.isFinite(rest.credits) ? rest.credits : 0,
+    is_admin: Boolean(rest.is_admin),
+    isModerator: Boolean(rest.isModerator),
+    totalSpentCredits:
+      typeof rest.totalSpentCredits === 'number' && Number.isFinite(rest.totalSpentCredits)
+        ? rest.totalSpentCredits
+        : 0,
+    channelKits: Array.isArray(rest.channelKits) ? rest.channelKits : [],
+    remixBlueprints: Array.isArray(rest.remixBlueprints) ? rest.remixBlueprints : [],
+    personalCrStatus: rest.personalCrStatus || 'not_connected',
+    remixDefaults: {
+      ...DEFAULT_REMIX_DEFAULTS,
+      ...(rest.remixDefaults && typeof rest.remixDefaults === 'object'
+        ? rest.remixDefaults
+        : {}),
+    },
+  };
+}
+
+export function toPublicBotSession(entry: BotSessionEntry): PublicBotSessionEntry {
+  const { cookiesEncrypted: _enc, ...rest } = entry;
   return rest;
 }
 
@@ -143,13 +279,32 @@ export function appendActivity(
   return item;
 }
 
+export function appendCreditLedger(
+  db: ClipfyDatabase,
+  entry: Omit<CreditLedgerEntry, 'id' | 'createdAt'>
+): CreditLedgerEntry {
+  if (!Array.isArray(db.creditLedger)) {
+    db.creditLedger = [];
+  }
+  const item: CreditLedgerEntry = {
+    ...entry,
+    id: `led_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+    createdAt: new Date().toISOString(),
+  };
+  db.creditLedger.unshift(item);
+  if (db.creditLedger.length > 1000) {
+    db.creditLedger = db.creditLedger.slice(0, 1000);
+  }
+  return item;
+}
+
 export function seedStarterWorkspaceForUser(db: ClipfyDatabase, userId: string): void {
   const existingUserCampaigns = db.campaigns.filter((c) => c.userId === userId);
   if (existingUserCampaigns.length > 0) return;
 
   const now = new Date().toISOString();
 
-  // Campaign 1: AI-Banned Comedy Podcast Clipping Campaign (with unlocked Google Doc + viral competitors)
+  // Campaign 1: AI-Banned Comedy Podcast Clipping Campaign
   const camp1Id = `camp_${userId.slice(0, 8)}_segura`;
   const camp1Rules: Campaign['rules'] = {
     aiBanned: true,
@@ -273,6 +428,10 @@ export function seedStarterWorkspaceForUser(db: ClipfyDatabase, userId: string):
   ];
 
   const camp1Verified = verifyAndRankVideos(camp1RawVideos, camp1Rules, '2026-11-10', false);
+  const camp1Budget = 6800;
+  const camp1BudgetPct = 68;
+  const camp1Cpm = 2.0;
+  const camp1MaxPayout = 1000;
 
   const camp1: Campaign = {
     id: camp1Id,
@@ -328,6 +487,19 @@ export function seedStarterWorkspaceForUser(db: ClipfyDatabase, userId: string):
     platformStats: camp1Verified.platformStats,
     videos: camp1Verified.videos,
     kpis: camp1Verified.kpis,
+    budgetRemaining: camp1Budget,
+    budgetRemainingPercent: camp1BudgetPct,
+    cpmRate: camp1Cpm,
+    maxPayoutPerClip: camp1MaxPayout,
+    viewsToBeatTop5: camp1Verified.kpis.viewsToBeat5th,
+    opportunityScore: calculateCampaignOpportunityScore({
+      budgetRemaining: camp1Budget,
+      budgetRemainingPercent: camp1BudgetPct,
+      cpmRate: camp1Cpm,
+      viewsToBeatTop5: camp1Verified.kpis.viewsToBeat5th,
+      aiBanned: camp1Rules.aiBanned,
+    }),
+    cachedAt: now,
     updatedAt: now,
   };
 
@@ -403,6 +575,10 @@ export function seedStarterWorkspaceForUser(db: ClipfyDatabase, userId: string):
   ];
 
   const camp2Verified = verifyAndRankVideos(camp2RawVideos, camp2Rules, '2026-11-15', true);
+  const camp2Budget = 4200;
+  const camp2BudgetPct = 84;
+  const camp2Cpm = 2.5;
+  const camp2MaxPayout = 750;
 
   const camp2: Campaign = {
     id: camp2Id,
@@ -440,6 +616,19 @@ export function seedStarterWorkspaceForUser(db: ClipfyDatabase, userId: string):
     platformStats: camp2Verified.platformStats,
     videos: camp2Verified.videos,
     kpis: camp2Verified.kpis,
+    budgetRemaining: camp2Budget,
+    budgetRemainingPercent: camp2BudgetPct,
+    cpmRate: camp2Cpm,
+    maxPayoutPerClip: camp2MaxPayout,
+    viewsToBeatTop5: camp2Verified.kpis.viewsToBeat5th,
+    opportunityScore: calculateCampaignOpportunityScore({
+      budgetRemaining: camp2Budget,
+      budgetRemainingPercent: camp2BudgetPct,
+      cpmRate: camp2Cpm,
+      viewsToBeatTop5: camp2Verified.kpis.viewsToBeat5th,
+      aiBanned: camp2Rules.aiBanned,
+    }),
+    cachedAt: now,
     updatedAt: now,
   };
 

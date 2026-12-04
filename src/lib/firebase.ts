@@ -90,7 +90,13 @@ export async function signInWithGooglePopup(): Promise<{
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: 'select_account' });
   const cred = await signInWithPopup(auth, provider);
+  if (!cred?.user?.uid) {
+    throw new Error('Google sign-in did not return a valid user account.');
+  }
   const idToken = await cred.user.getIdToken();
+  if (!idToken) {
+    throw new Error('Google sign-in did not return a valid ID token.');
+  }
   return {
     idToken,
     uid: cred.user.uid,
@@ -99,9 +105,10 @@ export async function signInWithGooglePopup(): Promise<{
   };
 }
 
-export async function syncUserProfileToFirestore(user: PublicUser): Promise<void> {
-  if (!auth.currentUser || auth.currentUser.uid !== user.id) return;
-  const path = `users/${user.id}`;
+export async function syncUserProfileToFirestore(
+  user: PublicUser | null | undefined
+): Promise<void> {
+  if (!user?.id || !auth.currentUser || auth.currentUser.uid !== user.id) return;
   try {
     await setDoc(
       doc(db, 'users', user.id),

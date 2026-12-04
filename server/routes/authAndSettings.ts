@@ -1,8 +1,14 @@
 import { Router } from 'express';
-import type { RemixDefaults, User } from '../../shared/types';
+import type {
+  ChannelKit,
+  RemixBlueprint,
+  RemixDefaults,
+  User,
+} from '../../shared/types';
 import { normalizeCrayoBaseUrl } from '../../shared/engine';
 import {
   appendActivity,
+  appendCreditLedger,
   getDbSnapshot,
   mutateDb,
   seedStarterWorkspaceForUser,
@@ -26,34 +32,58 @@ import {
 
 export const authRouter = Router();
 export const settingsRouter = Router();
+export const userRouter = Router();
+
+function buildAuthSuccessPayload(user: User): {
+  token: string;
+  user: ReturnType<typeof toPublicUser>;
+} {
+  const publicUser = toPublicUser(user);
+  const token = signSessionToken({
+    userId: publicUser.id,
+    email: publicUser.email,
+    is_admin: publicUser.is_admin,
+  });
+  return { token, user: publicUser };
+}
 
 authRouter.get('/bootstrap-status', (_req, res) => {
-  const db = getDbSnapshot();
-  res.json({ hasUsers: db.users.length > 0 });
+  try {
+    const db = getDbSnapshot();
+    res.json({ hasUsers: db.users.length > 0 });
+  } catch (err) {
+    res.status(500).json({
+      error:
+        err instanceof Error ? err.message : 'Unable to check workspace status.',
+    });
+  }
 });
 
 authRouter.post('/register', async (req, res) => {
-  const { email, password, name } = req.body as {
-    email?: string;
-    password?: string;
-    name?: string;
-  };
-
-  if (!email || !password || !name) {
-    res.status(400).json({ error: 'Name, email, and password are required.' });
-    return;
-  }
-  const cleanEmail = email.trim().toLowerCase();
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-    res.status(400).json({ error: 'Please enter a valid email address.' });
-    return;
-  }
-  if (password.length < 6) {
-    res.status(400).json({ error: 'Password must be at least 6 characters.' });
-    return;
-  }
-
   try {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      email?: unknown;
+      password?: unknown;
+      name?: unknown;
+    };
+    const email = typeof body.email === 'string' ? body.email : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+    const name = typeof body.name === 'string' ? body.name : '';
+
+    if (!email.trim() || !password || !name.trim()) {
+      res.status(400).json({ error: 'Name, email, and password are required.' });
+      return;
+    }
+    const cleanEmail = email.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    if (password.length < 6) {
+      res.status(400).json({ error: 'Password must be at least 6 characters.' });
+      return;
+    }
+
     const result = await mutateDb((db) => {
       if (db.users.some((u) => u.email === cleanEmail)) {
         throw new Error('An account with this email already exists.');
@@ -65,7 +95,9 @@ authRouter.post('/register', async (req, res) => {
         name: name.trim().slice(0, 80),
         passwordHash: hashPassword(password),
         is_admin: isFirst,
+        isModerator: false,
         credits: isFirst ? 100 : 10,
+        totalSpentCredits: 0,
         personalCrStatus: 'not_connected',
         remixDefaults: {
           aspectRatio: '9:16',
@@ -73,6 +105,8 @@ authRouter.post('/register', async (req, res) => {
           autoIncludeMandatoryHashtags: true,
           autoIncludeRequiredCaption: true,
         },
+        channelKits: [],
+        remixBlueprints: [],
         createdAt: new Date().toISOString(),
       };
       db.users.push(newUser);
@@ -80,130 +114,223 @@ authRouter.post('/register', async (req, res) => {
       appendActivity(db, {
         userId: newUser.id,
         type: 'admin_adjustment',
-        title: isFirst ? 'First Admin Account Registered' : 'Creator Account Registered',
+        title: isFirst
+          ? 'First Admin Account Registered'
+          : 'Creator Account Registered',
         detail: `Granted ${newUser.credits} initial credits.`,
         creditsDelta: newUser.credits,
+      });
+      appendCreditLedger(db, {
+        userId: newUser.id,
+        delta: newUser.credits,
+        reason: isFirst
+          ? 'Initial admin workspace grant'
+          : 'New creator welcome credit grant',
       });
       return newUser;
     });
 
-    const token = signSessionToken({
-      userId: result.id,
-      email: result.email,
-      is_admin: result.is_admin,
-    });
-    res.status(201).json({ token, user: toPublicUser(result) });
+    res.status(201).json(buildAuthSuccessPayload(result));
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Registration failed.' });
+    res
+      .status(400)
+      .json({ error: err instanceof Error ? err.message : 'Registration failed.' });
   }
 });
 
 authRouter.post('/login', (req, res) => {
-  const { email, password } = req.body as { email?: string; password?: string };
-  if (!email || !password) {
-    res.status(400).json({ error: 'Email and password are required.' });
-    return;
-  }
+  try {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      email?: unknown;
+      password?: unknown;
+    };
+    const email = typeof body.email === 'string' ? body.email : '';
+    const password = typeof body.password === 'string' ? body.password : '';
 
-  const db = getDbSnapshot();
-  const user = db.users.find((u) => u.email === email.trim().toLowerCase());
-  if (!user || !user.passwordHash || !verifyPassword(password, user.passwordHash)) {
-    res.status(401).json({ error: 'Invalid email or password.' });
-    return;
-  }
+    if (!email.trim() || !password) {
+      res.status(400).json({ error: 'Email and password are required.' });
+      return;
+    }
 
-  const token = signSessionToken({
-    userId: user.id,
-    email: user.email,
-    is_admin: user.is_admin,
-  });
-  res.json({ token, user: toPublicUser(user) });
+    const db = getDbSnapshot();
+    const user = db.users.find((u) => u.email === email.trim().toLowerCase());
+    if (
+      !user ||
+      !user.id ||
+      !user.passwordHash ||
+      !verifyPassword(password, user.passwordHash)
+    ) {
+      res.status(401).json({ error: 'Invalid email or password.' });
+      return;
+    }
+
+    res.json(buildAuthSuccessPayload(user));
+  } catch (err) {
+    res
+      .status(500)
+      .json({ error: err instanceof Error ? err.message : 'Sign-in failed.' });
+  }
 });
 
 authRouter.post('/demo-admin', async (_req, res) => {
-  const result = await mutateDb((db) => {
-    if (db.users.length === 0) {
-      const demoAdmin: User = {
-        id: 'usr_demo_admin',
-        email: 'admin@clipfy.studio',
-        name: 'Clipfy Admin',
-        passwordHash: '',
-        is_admin: true,
-        credits: 100,
-        personalCrStatus: 'not_connected',
-        remixDefaults: {
-          aspectRatio: '9:16',
-          captionStyle: 'bold_hormozi',
-          autoIncludeMandatoryHashtags: true,
-          autoIncludeRequiredCaption: true,
-        },
-        createdAt: new Date().toISOString(),
-      };
-      db.users.push(demoAdmin);
-      seedStarterWorkspaceForUser(db, demoAdmin.id);
-      appendActivity(db, {
-        userId: demoAdmin.id,
-        type: 'admin_adjustment',
-        title: 'Instant Admin Demo Activated',
-        detail: 'Auto-assigned Admin privileges and 100 starting credits.',
-        creditsDelta: 100,
-      });
-      return { user: demoAdmin };
-    }
+  try {
+    const result = await mutateDb((db) => {
+      if (db.users.length === 0) {
+        const demoAdmin: User = {
+          id: 'usr_demo_admin',
+          email: 'admin@clipfy.studio',
+          name: 'Clipfy Admin',
+          passwordHash: '',
+          is_admin: true,
+          isModerator: false,
+          credits: 100,
+          totalSpentCredits: 0,
+          personalCrStatus: 'not_connected',
+          remixDefaults: {
+            aspectRatio: '9:16',
+            captionStyle: 'bold_hormozi',
+            autoIncludeMandatoryHashtags: true,
+            autoIncludeRequiredCaption: true,
+          },
+          channelKits: [],
+          remixBlueprints: [],
+          createdAt: new Date().toISOString(),
+        };
+        db.users.push(demoAdmin);
+        seedStarterWorkspaceForUser(db, demoAdmin.id);
+        appendActivity(db, {
+          userId: demoAdmin.id,
+          type: 'admin_adjustment',
+          title: 'Instant Admin Demo Activated',
+          detail: 'Auto-assigned Admin privileges and 100 starting credits.',
+          creditsDelta: 100,
+        });
+        appendCreditLedger(db, {
+          userId: demoAdmin.id,
+          delta: 100,
+          reason: 'Instant Demo Admin starting balance',
+        });
+        return { user: demoAdmin };
+      }
 
-    const existingDemo = db.users.find((u) => u.id === 'usr_demo_admin');
-    if (existingDemo) {
-      return { user: existingDemo };
-    }
-    return { user: null };
-  });
-
-  if (!result.user) {
-    res.status(403).json({
-      error: 'Instant Demo Admin is only available on a fresh workspace. Please sign in with your account.',
+      const existingDemo = db.users.find((u) => u.id === 'usr_demo_admin');
+      if (existingDemo) {
+        return { user: existingDemo };
+      }
+      return { user: null };
     });
-    return;
-  }
 
-  const token = signSessionToken({
-    userId: result.user.id,
-    email: result.user.email,
-    is_admin: result.user.is_admin,
-  });
-  res.json({ token, user: toPublicUser(result.user) });
+    if (!result.user?.id) {
+      res.status(403).json({
+        error:
+          'Instant Demo Admin is only available on a fresh workspace. Please sign in with your account.',
+      });
+      return;
+    }
+
+    res.json(buildAuthSuccessPayload(result.user));
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Instant demo login failed.',
+    });
+  }
 });
 
-authRouter.post('/firebase', async (req, res) => {
-  const authHeader = req.headers.authorization || '';
-  const bearer = authHeader.startsWith('Bearer ')
-    ? authHeader.slice(7).trim()
-    : (req.body?.idToken as string) || '';
+async function handleGoogleOrFirebaseSignIn(
+  req: AuthedRequest,
+  res: import('express').Response
+): Promise<void> {
+  try {
+    const authHeader = req.headers.authorization || '';
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      idToken?: unknown;
+      token?: unknown;
+      credential?: unknown;
+    };
+    const bodyToken =
+      (typeof body.idToken === 'string' && body.idToken.trim()) ||
+      (typeof body.token === 'string' && body.token.trim()) ||
+      (typeof body.credential === 'string' && body.credential.trim()) ||
+      '';
+    const bearer = authHeader.startsWith('Bearer ')
+      ? authHeader.slice(7).trim()
+      : bodyToken;
 
-  if (!bearer) {
-    res.status(400).json({ error: 'Firebase ID token is required.' });
-    return;
+    if (!bearer) {
+      res.status(400).json({ error: 'Google / Firebase ID token is required.' });
+      return;
+    }
+
+    const user = await verifyFirebaseBearerToken(bearer);
+    if (!user?.id) {
+      res.status(401).json({ error: 'Invalid or expired Google sign-in token.' });
+      return;
+    }
+
+    res.json(buildAuthSuccessPayload(user));
+  } catch (err) {
+    res.status(500).json({
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Google sign-in verification failed.',
+    });
   }
+}
 
-  const user = await verifyFirebaseBearerToken(bearer);
-  if (!user) {
-    res.status(401).json({ error: 'Invalid Firebase ID token.' });
-    return;
-  }
-
-  res.json({ token: bearer, user: toPublicUser(user) });
-});
+authRouter.post('/firebase', handleGoogleOrFirebaseSignIn);
+authRouter.post('/google', handleGoogleOrFirebaseSignIn);
 
 authRouter.get('/me', requireAuth, (req: AuthedRequest, res) => {
-  res.json({ user: toPublicUser(req.user!) });
+  try {
+    if (!req.user?.id) {
+      res.status(401).json({ error: 'Session user not found.' });
+      return;
+    }
+    res.json({ user: toPublicUser(req.user) });
+  } catch (err) {
+    res.status(500).json({
+      error:
+        err instanceof Error ? err.message : 'Failed to load authenticated user.',
+    });
+  }
+});
+
+// --- User Ledger (/api/user/ledger & /api/settings/ledger) ---
+userRouter.use(requireAuth);
+userRouter.get('/ledger', (req: AuthedRequest, res) => {
+  const db = getDbSnapshot();
+  const entries = (db.creditLedger || [])
+    .filter((entry) => entry.userId === req.user!.id)
+    .slice(0, 200);
+  res.json({
+    ledger: entries,
+    credits: req.user!.credits,
+    totalSpentCredits: req.user!.totalSpentCredits ?? 0,
+  });
 });
 
 // --- User Settings ---
 settingsRouter.use(requireAuth);
 
+settingsRouter.get('/ledger', (req: AuthedRequest, res) => {
+  const db = getDbSnapshot();
+  const entries = (db.creditLedger || [])
+    .filter((entry) => entry.userId === req.user!.id)
+    .slice(0, 200);
+  res.json({
+    ledger: entries,
+    credits: req.user!.credits,
+    totalSpentCredits: req.user!.totalSpentCredits ?? 0,
+  });
+});
+
 settingsRouter.post('/cr-cookies', async (req: AuthedRequest, res) => {
   const { rawCookies } = req.body as { rawCookies?: string };
   if (!rawCookies || !rawCookies.trim()) {
-    res.status(400).json({ error: 'Paste Cookie-Editor JSON array or Cookie header string.' });
+    res
+      .status(400)
+      .json({ error: 'Paste Cookie-Editor JSON array or Cookie header string.' });
     return;
   }
 
@@ -231,7 +358,9 @@ settingsRouter.post('/cr-cookies', async (req: AuthedRequest, res) => {
       message: verified.message,
     });
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid cookies.' });
+    res
+      .status(400)
+      .json({ error: err instanceof Error ? err.message : 'Invalid cookies.' });
   }
 });
 
@@ -253,7 +382,9 @@ settingsRouter.post('/crayo-key', async (req: AuthedRequest, res) => {
   const hasBaseUrlField = typeof baseUrl === 'string';
 
   if (!hasNewKey && !hasBaseUrlField) {
-    res.status(400).json({ error: 'Provide a Crayo AI API key or Base URL to save.' });
+    res
+      .status(400)
+      .json({ error: 'Provide a Crayo AI API key or Base URL to save.' });
     return;
   }
 
@@ -268,7 +399,8 @@ settingsRouter.post('/crayo-key', async (req: AuthedRequest, res) => {
       normalizedBaseUrl = normalizeCrayoBaseUrl(baseUrl);
     } catch (err) {
       res.status(400).json({
-        error: err instanceof Error ? err.message : 'Invalid Crayo API Base URL.',
+        error:
+          err instanceof Error ? err.message : 'Invalid Crayo API Base URL.',
       });
       return;
     }
@@ -337,4 +469,209 @@ settingsRouter.put('/remix-defaults', async (req: AuthedRequest, res) => {
     return u;
   });
   res.json({ user: toPublicUser(updated) });
+});
+
+// --- Channel Kits CRUD ---
+settingsRouter.get('/channels', (req: AuthedRequest, res) => {
+  const db = getDbSnapshot();
+  const user = db.users.find((u) => u.id === req.user!.id);
+  res.json({ channelKits: user?.channelKits || [] });
+});
+
+settingsRouter.post('/channels', async (req: AuthedRequest, res) => {
+  const { name, platform, handle, niche, bioUrl, isDefault } = req.body as Partial<ChannelKit>;
+  if (!name?.trim() || !handle?.trim() || !bioUrl?.trim()) {
+    res.status(400).json({ error: 'Channel name, handle, and bio URL are required.' });
+    return;
+  }
+
+  const allowedPlatform =
+    platform === 'youtube' || platform === 'instagram' ? platform : 'tiktok';
+
+  const updated = await mutateDb((db) => {
+    const u = db.users.find((item) => item.id === req.user!.id);
+    if (!u) throw new Error('User not found.');
+    if (!Array.isArray(u.channelKits)) u.channelKits = [];
+
+    if (isDefault) {
+      for (const kit of u.channelKits) kit.isDefault = false;
+    }
+
+    const kit: ChannelKit = {
+      id: `kit_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      name: name.trim().slice(0, 60),
+      platform: allowedPlatform,
+      handle: handle.trim().startsWith('@') ? handle.trim() : `@${handle.trim()}`,
+      niche: (niche || 'General Clipping').trim().slice(0, 60),
+      bioUrl: bioUrl.trim(),
+      isDefault: Boolean(isDefault) || u.channelKits.length === 0,
+    };
+    u.channelKits.unshift(kit);
+    return u;
+  });
+
+  res.status(201).json({
+    user: toPublicUser(updated),
+    channelKits: updated.channelKits || [],
+  });
+});
+
+settingsRouter.put('/channels/:id', async (req: AuthedRequest, res) => {
+  const { name, platform, handle, niche, bioUrl, isDefault } = req.body as Partial<ChannelKit>;
+  try {
+    const updated = await mutateDb((db) => {
+      const u = db.users.find((item) => item.id === req.user!.id);
+      if (!u) throw new Error('User not found.');
+      if (!Array.isArray(u.channelKits)) u.channelKits = [];
+      const kit = u.channelKits.find((k) => k.id === req.params.id);
+      if (!kit) throw new Error('Channel kit not found.');
+
+      if (isDefault) {
+        for (const item of u.channelKits) item.isDefault = false;
+      }
+      if (name?.trim()) kit.name = name.trim().slice(0, 60);
+      if (platform === 'tiktok' || platform === 'youtube' || platform === 'instagram') {
+        kit.platform = platform;
+      }
+      if (handle?.trim()) {
+        kit.handle = handle.trim().startsWith('@')
+          ? handle.trim()
+          : `@${handle.trim()}`;
+      }
+      if (typeof niche === 'string') kit.niche = niche.trim().slice(0, 60);
+      if (bioUrl?.trim()) kit.bioUrl = bioUrl.trim();
+      if (typeof isDefault === 'boolean') kit.isDefault = isDefault;
+      return u;
+    });
+    res.json({
+      user: toPublicUser(updated),
+      channelKits: updated.channelKits || [],
+    });
+  } catch (err) {
+    res.status(404).json({ error: err instanceof Error ? err.message : 'Not found.' });
+  }
+});
+
+settingsRouter.delete('/channels/:id', async (req: AuthedRequest, res) => {
+  const updated = await mutateDb((db) => {
+    const u = db.users.find((item) => item.id === req.user!.id);
+    if (!u) throw new Error('User not found.');
+    u.channelKits = (u.channelKits || []).filter((k) => k.id !== req.params.id);
+    return u;
+  });
+  res.json({
+    user: toPublicUser(updated),
+    channelKits: updated.channelKits || [],
+  });
+});
+
+// --- Remix Blueprints CRUD ---
+settingsRouter.get('/blueprints', (req: AuthedRequest, res) => {
+  const db = getDbSnapshot();
+  const user = db.users.find((u) => u.id === req.user!.id);
+  res.json({ remixBlueprints: user?.remixBlueprints || [] });
+});
+
+settingsRouter.post('/blueprints', async (req: AuthedRequest, res) => {
+  const { name, aspectRatio, captionStyle, hookTone, targetLanguage } =
+    req.body as Partial<RemixBlueprint>;
+  if (!name?.trim()) {
+    res.status(400).json({ error: 'Blueprint preset name is required.' });
+    return;
+  }
+
+  const validAspect =
+    aspectRatio === '1:1' || aspectRatio === '16:9' ? aspectRatio : '9:16';
+  const validCaption =
+    captionStyle === 'clean_minimal' || captionStyle === 'neon_pop'
+      ? captionStyle
+      : 'bold_hormozi';
+  const validTone =
+    hookTone === 'controversial' ||
+    hookTone === 'storytime' ||
+    hookTone === 'direct_benefit'
+      ? hookTone
+      : 'curiosity';
+
+  const updated = await mutateDb((db) => {
+    const u = db.users.find((item) => item.id === req.user!.id);
+    if (!u) throw new Error('User not found.');
+    if (!Array.isArray(u.remixBlueprints)) u.remixBlueprints = [];
+
+    const bp: RemixBlueprint = {
+      id: `bp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      name: name.trim().slice(0, 60),
+      aspectRatio: validAspect,
+      captionStyle: validCaption,
+      hookTone: validTone,
+      targetLanguage: (targetLanguage || 'English').trim().slice(0, 32),
+    };
+    u.remixBlueprints.unshift(bp);
+    return u;
+  });
+
+  res.status(201).json({
+    user: toPublicUser(updated),
+    remixBlueprints: updated.remixBlueprints || [],
+  });
+});
+
+settingsRouter.put('/blueprints/:id', async (req: AuthedRequest, res) => {
+  const { name, aspectRatio, captionStyle, hookTone, targetLanguage } =
+    req.body as Partial<RemixBlueprint>;
+  try {
+    const updated = await mutateDb((db) => {
+      const u = db.users.find((item) => item.id === req.user!.id);
+      if (!u) throw new Error('User not found.');
+      if (!Array.isArray(u.remixBlueprints)) u.remixBlueprints = [];
+      const bp = u.remixBlueprints.find((item) => item.id === req.params.id);
+      if (!bp) throw new Error('Blueprint not found.');
+
+      if (name?.trim()) bp.name = name.trim().slice(0, 60);
+      if (aspectRatio === '9:16' || aspectRatio === '1:1' || aspectRatio === '16:9') {
+        bp.aspectRatio = aspectRatio;
+      }
+      if (
+        captionStyle === 'bold_hormozi' ||
+        captionStyle === 'clean_minimal' ||
+        captionStyle === 'neon_pop'
+      ) {
+        bp.captionStyle = captionStyle;
+      }
+      if (
+        hookTone === 'curiosity' ||
+        hookTone === 'controversial' ||
+        hookTone === 'storytime' ||
+        hookTone === 'direct_benefit'
+      ) {
+        bp.hookTone = hookTone;
+      }
+      if (targetLanguage?.trim()) {
+        bp.targetLanguage = targetLanguage.trim().slice(0, 32);
+      }
+      return u;
+    });
+
+    res.json({
+      user: toPublicUser(updated),
+      remixBlueprints: updated.remixBlueprints || [],
+    });
+  } catch (err) {
+    res.status(404).json({ error: err instanceof Error ? err.message : 'Not found.' });
+  }
+});
+
+settingsRouter.delete('/blueprints/:id', async (req: AuthedRequest, res) => {
+  const updated = await mutateDb((db) => {
+    const u = db.users.find((item) => item.id === req.user!.id);
+    if (!u) throw new Error('User not found.');
+    u.remixBlueprints = (u.remixBlueprints || []).filter(
+      (b) => b.id !== req.params.id
+    );
+    return u;
+  });
+  res.json({
+    user: toPublicUser(updated),
+    remixBlueprints: updated.remixBlueprints || [],
+  });
 });

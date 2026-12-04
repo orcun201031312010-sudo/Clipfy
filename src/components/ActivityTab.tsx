@@ -1,4 +1,5 @@
 import React from 'react';
+import { motion } from 'framer-motion';
 import {
   Activity as ActivityIcon,
   Bot,
@@ -9,76 +10,93 @@ import {
   Wallet,
 } from 'lucide-react';
 import type { ActivityItem } from '../../shared/types';
+import { SpatialCard3D } from './ui/SpatialCard3D';
 
 interface ActivityTabProps {
-  activities: ActivityItem[];
+  activities: (ActivityItem | any)[];
   onRefresh: () => void;
 }
 
 export function ActivityTab({ activities, onRefresh }: ActivityTabProps) {
+  const list = Array.isArray(activities) ? activities : [];
+
   return (
-    <div className="bg-[#121216] border border-[#27272A] rounded-xl p-6 space-y-5">
+    <SpatialCard3D disableTilt className="p-6 space-y-5">
       <div className="flex items-center justify-between gap-3">
-        <div>
-          <h3 className="text-base font-semibold text-[#FAFAFA]">
-            Workspace Audit Feed
-          </h3>
-          <p className="text-xs text-[#A1A1AA]">
-            Real-time log of Shared Bot auto-joins, Google Doc extractions, video scans, credit charges, and automatic refunds.
-          </p>
-        </div>
+        <h3 className="text-base font-semibold text-[#FAFAFA]">
+          Workspace Audit Feed
+        </h3>
         <button
           type="button"
           onClick={onRefresh}
-          className="px-3 py-1.5 rounded-lg bg-[#18181B] hover:bg-[#27272A] border border-[#27272A] text-xs font-medium text-[#FAFAFA] flex items-center gap-1.5 cursor-pointer"
+          className="px-3 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/10 text-xs font-medium text-[#FAFAFA] flex items-center gap-1.5 cursor-pointer transition-colors"
         >
-          <RefreshCw className="w-3.5 h-3.5" />
+          <RefreshCw className="w-3.5 h-3.5 text-[#06B6D4]" />
           Refresh
         </button>
       </div>
 
-      {activities.length === 0 ? (
+      {list.length === 0 ? (
         <div className="py-10 text-center text-xs text-[#71717A]">
           No activity recorded yet.
         </div>
       ) : (
-        <div className="divide-y divide-[#27272A]">
-          {activities.map((item) => {
+        <div className="divide-y divide-white/10">
+          {list.map((rawItem, idx) => {
+            const isStr = typeof rawItem === 'string';
+            const item = isStr
+              ? {
+                  id: `str_${idx}`,
+                  type: 'gemini_analysis' as const,
+                  title: 'Activity Notice',
+                  detail: rawItem,
+                  creditsDelta: 0,
+                  createdAt: new Date().toISOString(),
+                }
+              : rawItem || {};
+
+            const type = item.type || 'gemini_analysis';
             const Icon =
-              item.type === 'auto_join'
+              type === 'auto_join'
                 ? Bot
-                : item.type === 'doc_extraction'
+                : type === 'doc_extraction'
                 ? FileText
-                : item.type === 'video_scan'
+                : type === 'video_scan'
                 ? Search
-                : item.type === 'gemini_analysis'
+                : type === 'gemini_analysis'
                 ? Sparkles
-                : item.type === 'credit_charge' || item.type === 'credit_refund'
+                : type === 'credit_charge' || type === 'credit_refund'
                 ? Wallet
                 : ActivityIcon;
 
+            const creditsDelta = typeof item.creditsDelta === 'number' ? item.creditsDelta : 0;
             const deltaLabel =
-              item.creditsDelta > 0
-                ? `+${item.creditsDelta} cr`
-                : item.creditsDelta < 0
-                ? `${item.creditsDelta} cr`
+              creditsDelta > 0
+                ? `+${creditsDelta} cr`
+                : creditsDelta < 0
+                ? `${creditsDelta} cr`
                 : null;
 
+            const createdAt = item.createdAt || new Date().toISOString();
+
             return (
-              <div
-                key={item.id}
+              <motion.div
+                key={item.id || `act_${idx}`}
+                initial={{ opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.22, delay: Math.min(idx * 0.03, 0.25) }}
                 className="py-3.5 first:pt-0 last:pb-0 flex items-start justify-between gap-4"
               >
                 <div className="flex items-start gap-3 min-w-0">
-                  <div className="w-8 h-8 rounded-lg bg-[#09090B] border border-[#27272A] flex items-center justify-center text-[#06B6D4] shrink-0 mt-0.5">
+                  <div className="w-8 h-8 rounded-lg bg-[#09090B]/90 border border-white/10 flex items-center justify-center text-[#06B6D4] shrink-0 mt-0.5">
                     <Icon className="w-4 h-4" />
                   </div>
                   <div className="space-y-0.5 min-w-0">
                     <div className="text-sm font-medium text-[#FAFAFA]">
-                      {item.title}
+                      {item.title || 'Activity Event'}
                     </div>
                     <p className="text-xs text-[#A1A1AA] break-words">
-                      {item.detail}
+                      {item.detail || ''}
                     </p>
                   </div>
                 </div>
@@ -87,23 +105,21 @@ export function ActivityTab({ activities, onRefresh }: ActivityTabProps) {
                   {deltaLabel && (
                     <div
                       className={`text-xs font-mono-num font-semibold ${
-                        item.creditsDelta > 0
-                          ? 'text-[#10B981]'
-                          : 'text-[#F59E0B]'
+                        creditsDelta > 0 ? 'text-[#10B981]' : 'text-[#F59E0B]'
                       }`}
                     >
                       {deltaLabel}
                     </div>
                   )}
                   <div className="text-[11px] font-mono-num text-[#71717A]">
-                    {new Date(item.createdAt).toLocaleTimeString()}
+                    {new Date(createdAt).toLocaleTimeString()}
                   </div>
                 </div>
-              </div>
+              </motion.div>
             );
           })}
         </div>
       )}
-    </div>
+    </SpatialCard3D>
   );
 }

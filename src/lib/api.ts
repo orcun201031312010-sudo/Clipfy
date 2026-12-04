@@ -2,9 +2,15 @@ import type {
   ActivityItem,
   AdminOverview,
   Campaign,
+  ChannelKit,
+  CreditLedgerEntry,
   PreflightCheckInput,
   PreflightResult,
+  PublicBotSessionEntry,
   PublicUser,
+  PublishedClip,
+  RadarCampaign,
+  RemixBlueprint,
   RemixDefaults,
   RemixJob,
 } from '../../shared/types';
@@ -36,42 +42,141 @@ async function apiRequest<T>(
     headers,
   });
 
-  const data = (await resp.json().catch(() => ({}))) as T & { error?: string };
+  const rawText = await resp.text();
+  let data: (T & { error?: string }) | null = null;
+  if (rawText.trim()) {
+    try {
+      data = JSON.parse(rawText) as T & { error?: string };
+    } catch {
+      data = null;
+    }
+  }
+
   if (!resp.ok) {
-    throw new Error(data.error || `Request failed with HTTP ${resp.status}`);
+    throw new Error(data?.error || `Request failed with HTTP ${resp.status}`);
+  }
+  if (!data || typeof data !== 'object') {
+    throw new Error('Server returned an unexpected non-JSON response.');
   }
   return data;
 }
 
+function assertAuthSessionPayload(
+  data: { token?: string; user?: PublicUser; error?: string } | null | undefined,
+  fallbackError: string
+): { token: string; user: PublicUser } {
+  if (!data?.user?.id || !data?.token) {
+    throw new Error(data?.error || fallbackError);
+  }
+  return { token: data.token, user: data.user };
+}
+
+export interface TrackerClipItem extends PublishedClip {
+  campaignBudgetPercent?: number;
+  campaignBudgetRemaining?: number | null;
+  adminBudgetStatus?: string;
+  budgetBurnWarning?: boolean;
+}
+
+export interface TrackerPayload {
+  clips: TrackerClipItem[];
+  totalEstimatedEarnings: number;
+  totalViews: number;
+  hasLowBudgetWarning: boolean;
+}
+
+export interface HookVariationResponse {
+  hooks: {
+    tone: 'curiosity' | 'direct_benefit' | 'storytime';
+    label: string;
+    hookText: string;
+    compliantCaption: string;
+  }[];
+  targetLanguage: string;
+  modelUsed: string;
+}
+
 export const api = {
-  bootstrapStatus: () => apiRequest<{ hasUsers: boolean }>('/api/auth/bootstrap-status'),
-  demoAdminLogin: () =>
-    apiRequest<{ token: string; user: PublicUser }>('/api/auth/demo-admin', {
-      method: 'POST',
-    }),
-  register: (payload: { name: string; email: string; password: string }) =>
-    apiRequest<{ token: string; user: PublicUser }>('/api/auth/register', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-  login: (payload: { email: string; password: string }) =>
-    apiRequest<{ token: string; user: PublicUser }>('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-  exchangeFirebaseToken: (idToken: string) =>
-    apiRequest<{ token: string; user: PublicUser }>('/api/auth/firebase', {
-      method: 'POST',
-      body: JSON.stringify({ idToken }),
-    }),
-  me: () => apiRequest<{ user: PublicUser }>('/api/auth/me'),
+  bootstrapStatus: () =>
+    apiRequest<{ hasUsers: boolean }>('/api/auth/bootstrap-status'),
+  demoAdminLogin: async () =>
+    assertAuthSessionPayload(
+      await apiRequest<{ token?: string; user?: PublicUser; error?: string }>(
+        '/api/auth/demo-admin',
+        { method: 'POST' }
+      ),
+      'Demo admin sign-in did not return a valid session.'
+    ),
+  register: async (payload: { name: string; email: string; password: string }) =>
+    assertAuthSessionPayload(
+      await apiRequest<{ token?: string; user?: PublicUser; error?: string }>(
+        '/api/auth/register',
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }
+      ),
+      'Registration did not return a valid session.'
+    ),
+  login: async (payload: { email: string; password: string }) =>
+    assertAuthSessionPayload(
+      await apiRequest<{ token?: string; user?: PublicUser; error?: string }>(
+        '/api/auth/login',
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }
+      ),
+      'Sign-in did not return a valid session.'
+    ),
+  exchangeFirebaseToken: async (idToken: string) =>
+    assertAuthSessionPayload(
+      await apiRequest<{ token?: string; user?: PublicUser; error?: string }>(
+        '/api/auth/firebase',
+        {
+          method: 'POST',
+          body: JSON.stringify({ idToken }),
+        }
+      ),
+      'Google sign-in did not return a valid session.'
+    ),
+  googleLogin: async (idToken: string) =>
+    assertAuthSessionPayload(
+      await apiRequest<{ token?: string; user?: PublicUser; error?: string }>(
+        '/api/auth/google',
+        {
+          method: 'POST',
+          body: JSON.stringify({ idToken }),
+        }
+      ),
+      'Google sign-in did not return a valid session.'
+    ),
+  me: async () => {
+    const data = await apiRequest<{ user?: PublicUser; error?: string }>(
+      '/api/auth/me'
+    );
+    if (!data?.user?.id) {
+      throw new Error(data?.error || 'Session user profile is unavailable.');
+    }
+    return { user: data.user };
+  },
 
   listCampaigns: () => apiRequest<{ campaigns: Campaign[] }>('/api/campaigns'),
-  analyzeCampaign: (url: string) =>
-    apiRequest<{ campaign: Campaign }>('/api/campaigns/analyze', {
-      method: 'POST',
-      body: JSON.stringify({ url }),
-    }),
+  getCampaignRadar: () =>
+    apiRequest<{ radarCampaigns: RadarCampaign[] }>('/api/campaigns/radar'),
+  discoverPublicRadar: () =>
+    apiRequest<{ radarCampaigns: RadarCampaign[]; discoveredNewCount: number }>(
+      '/api/campaigns/radar/discover',
+      { method: 'POST' }
+    ),
+  analyzeCampaign: (url: string, forceRefresh = false) =>
+    apiRequest<{ campaign: Campaign; cached?: boolean }>(
+      '/api/campaigns/analyze',
+      {
+        method: 'POST',
+        body: JSON.stringify({ url, forceRefresh }),
+      }
+    ),
   rerunCampaign: (id: string) =>
     apiRequest<{ campaign: Campaign }>(`/api/campaigns/${id}/rerun`, {
       method: 'POST',
@@ -86,10 +191,13 @@ export const api = {
       body: JSON.stringify({ videoUrl }),
     }),
   preflightCheck: (id: string, input: PreflightCheckInput) =>
-    apiRequest<{ result: PreflightResult }>(`/api/campaigns/${id}/preflight-check`, {
-      method: 'POST',
-      body: JSON.stringify(input),
-    }),
+    apiRequest<{ result: PreflightResult }>(
+      `/api/campaigns/${id}/preflight-check`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      }
+    ),
 
   resolveMp4: (sourceVideoUrl: string, directMp4Url?: string) =>
     apiRequest<{
@@ -114,6 +222,18 @@ export const api = {
     );
   },
 
+  generateRemixHooks: (payload: {
+    campaignId: string;
+    sourceVideoUrl?: string;
+    customHook?: string;
+    hookCount?: 1 | 3;
+    targetLanguage?: string;
+  }) =>
+    apiRequest<HookVariationResponse>('/api/remix/generate-hooks', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   startRemix: (payload: {
     campaignId: string;
     sourceVideoUrl: string;
@@ -121,14 +241,34 @@ export const api = {
     customHook?: string;
     aspectRatio?: '9:16' | '1:1' | '16:9';
     captionStyle?: 'bold_hormozi' | 'clean_minimal' | 'neon_pop';
+    hookTone?: string;
+    targetLanguage?: string;
   }) =>
     apiRequest<{ job: RemixJob; user: PublicUser }>('/api/remix/start', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
 
+  startBatchRemix: (payload: {
+    campaignId: string;
+    sourceVideoUrl: string;
+    directMp4Url?: string;
+    hooks: { hookText: string; tone?: string }[];
+    aspectRatio?: '9:16' | '1:1' | '16:9';
+    captionStyle?: 'bold_hormozi' | 'clean_minimal' | 'neon_pop';
+    targetLanguage?: string;
+  }) =>
+    apiRequest<{ jobs: RemixJob[]; user: PublicUser }>(
+      '/api/remix/batch-start',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
   listRemixJobs: () => apiRequest<{ jobs: RemixJob[] }>('/api/remix/jobs'),
-  listActivities: () => apiRequest<{ activities: ActivityItem[] }>('/api/activities'),
+  listActivities: () =>
+    apiRequest<{ activities: ActivityItem[] }>('/api/activities'),
 
   copilotChat: (payload: {
     campaignId?: string;
@@ -155,6 +295,62 @@ export const api = {
     );
   },
 
+  // User Settings, Kits, Blueprints & Credit Ledger
+  getUserLedger: () =>
+    apiRequest<{
+      ledger: CreditLedgerEntry[];
+      credits: number;
+      totalSpentCredits: number;
+    }>('/api/user/ledger'),
+
+  saveChannelKit: (kit: Omit<ChannelKit, 'id'>) =>
+    apiRequest<{ user: PublicUser; channelKits: ChannelKit[] }>(
+      '/api/settings/channels',
+      {
+        method: 'POST',
+        body: JSON.stringify(kit),
+      }
+    ),
+  updateChannelKit: (id: string, kit: Partial<ChannelKit>) =>
+    apiRequest<{ user: PublicUser; channelKits: ChannelKit[] }>(
+      `/api/settings/channels/${id}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(kit),
+      }
+    ),
+  deleteChannelKit: (id: string) =>
+    apiRequest<{ user: PublicUser; channelKits: ChannelKit[] }>(
+      `/api/settings/channels/${id}`,
+      {
+        method: 'DELETE',
+      }
+    ),
+
+  saveBlueprint: (bp: Omit<RemixBlueprint, 'id'>) =>
+    apiRequest<{ user: PublicUser; remixBlueprints: RemixBlueprint[] }>(
+      '/api/settings/blueprints',
+      {
+        method: 'POST',
+        body: JSON.stringify(bp),
+      }
+    ),
+  updateBlueprint: (id: string, bp: Partial<RemixBlueprint>) =>
+    apiRequest<{ user: PublicUser; remixBlueprints: RemixBlueprint[] }>(
+      `/api/settings/blueprints/${id}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(bp),
+      }
+    ),
+  deleteBlueprint: (id: string) =>
+    apiRequest<{ user: PublicUser; remixBlueprints: RemixBlueprint[] }>(
+      `/api/settings/blueprints/${id}`,
+      {
+        method: 'DELETE',
+      }
+    ),
+
   saveCrCookies: (rawCookies: string) =>
     apiRequest<{
       user: PublicUser;
@@ -171,7 +367,9 @@ export const api = {
   saveCrayoKey: (payload: { apiKey?: string; baseUrl?: string } | string) =>
     apiRequest<{ user: PublicUser }>('/api/settings/crayo-key', {
       method: 'POST',
-      body: JSON.stringify(typeof payload === 'string' ? { apiKey: payload } : payload),
+      body: JSON.stringify(
+        typeof payload === 'string' ? { apiKey: payload } : payload
+      ),
     }),
   testCrayoKey: (payload?: { apiKey?: string; baseUrl?: string }) =>
     apiRequest<{
@@ -179,7 +377,12 @@ export const api = {
       message: string;
       baseUrl?: string;
       account?: { id?: string; name?: string; email?: string; plan?: string };
-      credits?: { export?: number; voiceover?: number; image?: number; video?: number };
+      credits?: {
+        export?: number;
+        voiceover?: number;
+        image?: number;
+        video?: number;
+      };
     }>('/api/settings/crayo-test', {
       method: 'POST',
       body: JSON.stringify(payload || {}),
@@ -190,22 +393,73 @@ export const api = {
       body: JSON.stringify(defaults),
     }),
 
-  adminOverview: () => apiRequest<AdminOverview>('/api/admin/overview'),
-  adminAdjustCredits: (userId: string, delta: number) =>
-    apiRequest<{ user: PublicUser }>(`/api/admin/users/${userId}/credits`, {
+  // Published Clips & Live Earnings Tracker
+  listTrackerClips: () => apiRequest<TrackerPayload>('/api/tracker/clips'),
+  addTrackerClip: (payload: {
+    campaignId: string;
+    channelKitId?: string;
+    postUrl: string;
+    initialViews?: number;
+  }) =>
+    apiRequest<TrackerPayload>('/api/tracker/clips', {
       method: 'POST',
-      body: JSON.stringify({ delta }),
+      body: JSON.stringify(payload),
+    }),
+  syncTrackerClips: () =>
+    apiRequest<TrackerPayload>('/api/tracker/sync', { method: 'POST' }),
+  deleteTrackerClip: (id: string) =>
+    apiRequest<TrackerPayload>(`/api/tracker/clips/${id}`, {
+      method: 'DELETE',
+    }),
+
+  // Advanced Admin Control Center
+  adminOverview: () => apiRequest<AdminOverview>('/api/admin/overview'),
+  adminAdjustCredits: (userId: string, delta: number, note?: string) =>
+    apiRequest<{ user: PublicUser }>(`/api/admin/users/${userId}/credits`, {
+      method: 'PATCH',
+      body: JSON.stringify({ delta, note }),
+    }),
+  adminUpdateRole: (
+    userId: string,
+    payload: { is_admin?: boolean; isModerator?: boolean }
+  ) =>
+    apiRequest<{ user: PublicUser }>(`/api/admin/users/${userId}/role`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
     }),
   adminSaveIntegrations: (payload: {
     youtubeApiKey?: string;
     apifyApiToken?: string;
     geminiApiKey?: string;
     apifyMp4ActorId?: string;
+    researchCooldownSeconds?: number;
   }) =>
     apiRequest<{ ok: boolean }>('/api/admin/integrations', {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
+  adminUpdateCooldown: (researchCooldownSeconds: number) =>
+    apiRequest<{ researchCooldownSeconds: number }>('/api/admin/cooldown', {
+      method: 'PUT',
+      body: JSON.stringify({ researchCooldownSeconds }),
+    }),
+  adminAddBot: (label: string, rawCookies: string) =>
+    apiRequest<{ botPool: PublicBotSessionEntry[]; message: string }>(
+      '/api/admin/bots',
+      {
+        method: 'POST',
+        body: JSON.stringify({ label, rawCookies }),
+      }
+    ),
+  adminDeleteBot: (id: string) =>
+    apiRequest<{ botPool: PublicBotSessionEntry[] }>(`/api/admin/bots/${id}`, {
+      method: 'DELETE',
+    }),
+  adminHealthCheckBots: () =>
+    apiRequest<{ botPool: PublicBotSessionEntry[]; checkedCount: number }>(
+      '/api/admin/bots/health-check',
+      { method: 'POST' }
+    ),
   adminSaveBotSession: (rawCookies: string) =>
     apiRequest<{
       botStatus: string;
@@ -216,8 +470,30 @@ export const api = {
       body: JSON.stringify({ rawCookies }),
     }),
   adminToggleAutoJoin: (enabled: boolean) =>
-    apiRequest<{ auto_join_enabled: boolean }>('/api/admin/bot-session/toggle', {
-      method: 'PUT',
-      body: JSON.stringify({ enabled }),
-    }),
+    apiRequest<{ auto_join_enabled: boolean }>(
+      '/api/admin/bot-session/toggle',
+      {
+        method: 'PUT',
+        body: JSON.stringify({ enabled }),
+      }
+    ),
+  adminOverrideCampaign: (
+    campaignId: string,
+    payload: {
+      adminPinnedNote?: string;
+      adminOverrideHashtags?: string[] | string;
+      adminBudgetStatus?: string;
+      budgetRemaining?: number;
+      budgetRemainingPercent?: number;
+      cpmRate?: number;
+      maxPayoutPerClip?: number;
+    }
+  ) =>
+    apiRequest<{ campaign: Campaign; cachedCampaigns: RadarCampaign[] }>(
+      `/api/admin/campaigns/${campaignId}/override`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
 };

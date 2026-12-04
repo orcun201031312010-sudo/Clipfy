@@ -1,6 +1,11 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { Campaign, CampaignRules } from '../shared/types';
-import { buildAppliesWhenKeywords } from '../shared/engine';
+import {
+  buildAppliesWhenKeywords,
+  cleanPhraseForCaption,
+  detectBriefLanguage,
+  selectApplicablePhrases,
+} from '../shared/engine';
 import { decryptSecret } from './vault';
 import { getDbSnapshot } from './db';
 
@@ -419,3 +424,302 @@ export async function analyzeFileWithGemini(params: {
     throw new Error(formatGeminiError(err));
   }
 }
+
+export interface GeneratedHookVariation {
+  tone: 'curiosity' | 'direct_benefit' | 'storytime';
+  label: string;
+  hookText: string;
+  compliantCaption: string;
+}
+
+function buildCompliantHookCaption(
+  campaign: Campaign,
+  hookText: string,
+  sourceContext = ''
+): string {
+  const parts = [hookText.trim()];
+  const applicabilityText = `${hookText} ${sourceContext}`;
+  for (const phrase of selectApplicablePhrases(
+    campaign.rules.requiredPhrases || [],
+    applicabilityText
+  )) {
+    const clean = cleanPhraseForCaption(phrase.text);
+    if (clean && !hookText.toLowerCase().includes(clean.toLowerCase())) {
+      parts.push(clean);
+    }
+  }
+  const tags = campaign.adminOverrideHashtags?.length
+    ? campaign.adminOverrideHashtags
+    : campaign.rules.mandatoryHashtags || [];
+  if (tags.length > 0) {
+    parts.push(tags.join(' '));
+  }
+  return parts.filter(Boolean).join(' ').trim();
+}
+
+function buildDeterministicHooksFallback(params: {
+  campaign: Campaign;
+  targetLanguage: string;
+  customHook?: string;
+  sourceContext?: string;
+  hookCount: 1 | 3;
+}): GeneratedHookVariation[] {
+  const lang = params.targetLanguage;
+  const title = params.campaign.title;
+  const baseHook = params.customHook?.trim();
+
+  const templatesByLang: Record<
+    string,
+    { tone: GeneratedHookVariation['tone']; label: string; hook: string }[]
+  > = {
+    French: [
+      {
+        tone: 'curiosity',
+        label: 'Curiosité',
+        hook: baseHook
+          ? `Personne ne parle de ça sur ${baseHook}… attendez la fin`
+          : `Personne ne parle de ce détail sur ${title} — attendez la fin`,
+      },
+      {
+        tone: 'direct_benefit',
+        label: 'Bénéfice Direct',
+        hook: `Voici exactement pourquoi tout le monde s'arrache ${title} cette semaine`,
+      },
+      {
+        tone: 'storytime',
+        label: 'Storytime',
+        hook: `J'ai testé ${title} pendant 7 jours et je ne m'attendais vraiment pas à ce résultat`,
+      },
+    ],
+    Spanish: [
+      {
+        tone: 'curiosity',
+        label: 'Curiosidad',
+        hook: baseHook
+          ? `Nadie te cuenta este detalle sobre ${baseHook}… espera al final`
+          : `Nadie te cuenta esto sobre ${title} — espera hasta el final`,
+      },
+      {
+        tone: 'direct_benefit',
+        label: 'Beneficio Directo',
+        hook: `Por esto todo el mundo está probando ${title} ahora mismo`,
+      },
+      {
+        tone: 'storytime',
+        label: 'Storytime',
+        hook: `Probé ${title} esta semana y no esperaba este giro al final`,
+      },
+    ],
+    German: [
+      {
+        tone: 'curiosity',
+        label: 'Neugier',
+        hook: `Niemand spricht über dieses Detail bei ${title} — warte bis zum Ende`,
+      },
+      {
+        tone: 'direct_benefit',
+        label: 'Direkter Nutzen',
+        hook: `Deshalb redet gerade jeder über ${title}`,
+      },
+      {
+        tone: 'storytime',
+        label: 'Storytime',
+        hook: `Ich habe ${title} getestet und mit diesem Ergebnis nicht gerechnet`,
+      },
+    ],
+    Portuguese: [
+      {
+        tone: 'curiosity',
+        label: 'Curiosidade',
+        hook: `Ninguém está falando sobre esse detalhe em ${title} — assista até o final`,
+      },
+      {
+        tone: 'direct_benefit',
+        label: 'Benefício Direto',
+        hook: `É por isso que todo mundo está testando ${title} agora`,
+      },
+      {
+        tone: 'storytime',
+        label: 'Storytime',
+        hook: `Testei ${title} esta semana e não esperava esse resultado no final`,
+      },
+    ],
+  };
+
+  const englishDefaults: {
+    tone: GeneratedHookVariation['tone'];
+    label: string;
+    hook: string;
+  }[] = [
+    {
+      tone: 'curiosity',
+      label: 'Curiosity',
+      hook: baseHook
+        ? `Wait until you see the ending of this ${baseHook} clip`
+        : `Nobody talks about this part of ${title} — wait for the ending`,
+    },
+    {
+      tone: 'direct_benefit',
+      label: 'Direct Benefit',
+      hook: `Here is why everyone is clipping ${title} right now`,
+    },
+    {
+      tone: 'storytime',
+      label: 'Storytime',
+      hook: `I watched 50 clips of ${title} so you didn't have to — watch what happens next`,
+    },
+  ];
+
+  const chosen = (templatesByLang[lang] || englishDefaults).slice(
+    0,
+    params.hookCount
+  );
+
+  return chosen.map((item) => ({
+    tone: item.tone,
+    label: item.label,
+    hookText: item.hook,
+    compliantCaption: buildCompliantHookCaption(
+      params.campaign,
+      item.hook,
+      params.sourceContext
+    ),
+  }));
+}
+
+export async function generateHooksWithGemini(params: {
+  campaign: Campaign;
+  sourceContext?: string;
+  customHook?: string;
+  targetLanguage?: string;
+  hookCount: 1 | 3;
+}): Promise<{
+  hooks: GeneratedHookVariation[];
+  targetLanguage: string;
+  modelUsed: string;
+  usedGemini: boolean;
+}> {
+  const briefCorpus = [
+    params.campaign.title,
+    params.campaign.summary,
+    ...(params.campaign.rules.requiredPhrases || []).map((p) => p.text),
+    ...(params.campaign.rules.contentRules || []).map((r) => r.text),
+    params.sourceContext || '',
+  ].join(' ');
+
+  const targetLanguage =
+    params.targetLanguage?.trim() || detectBriefLanguage(briefCorpus);
+
+  try {
+    const ai = getGeminiClient();
+    const prompt = `Campaign: "${params.campaign.title}"
+Summary: ${params.campaign.summary}
+Target Language: ${targetLanguage}
+Source video / product context: ${params.sourceContext || 'General campaign clip'}
+Existing hook draft (if any): ${params.customHook || 'None'}
+Generate exactly ${params.hookCount} distinct viral short-form opening hook(s) written natively in ${targetLanguage}.
+${
+  params.hookCount === 3
+    ? 'Use the 3 tones: curiosity, direct_benefit, and storytime.'
+    : 'Make it punchy, localized, and ready for the first 3 seconds.'
+}
+Do NOT include hashtags or legal disclaimers inside hookText itself (we append mandatory hashtags and applicable product-scoped phrases automatically).`;
+
+    const geminiPromise = ai.models.generateContent({
+      model: 'gemini-3.1-flash-lite',
+      contents: prompt,
+      config: {
+        systemInstruction:
+          'You are a viral short-form hook copywriter. Return punchy, natural hooks strictly in the requested target language without hashtags.',
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            hooks: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  tone: {
+                    type: Type.STRING,
+                    description: 'curiosity, direct_benefit, or storytime',
+                  },
+                  label: { type: Type.STRING },
+                  hookText: { type: Type.STRING },
+                },
+                required: ['tone', 'hookText'],
+              },
+            },
+          },
+          required: ['hooks'],
+        },
+      },
+    });
+
+    const response = await Promise.race([
+      geminiPromise,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Gemini hook timeout')), 4500)
+      ),
+    ]);
+
+    const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+      hooks?: { tone?: string; label?: string; hookText?: string }[];
+    };
+
+    const allowedTones = ['curiosity', 'direct_benefit', 'storytime'] as const;
+    const rawHooks = (parsed.hooks || [])
+      .filter((h) => h.hookText && h.hookText.trim().length > 3)
+      .slice(0, params.hookCount);
+
+    if (rawHooks.length === 0) {
+      throw new Error('Gemini returned zero hooks');
+    }
+
+    const hooks: GeneratedHookVariation[] = rawHooks.map((h, idx) => {
+      const normalizedTone = allowedTones.includes(
+        h.tone as (typeof allowedTones)[number]
+      )
+        ? (h.tone as (typeof allowedTones)[number])
+        : allowedTones[idx % allowedTones.length];
+      const hookText = h.hookText!.trim();
+      const fallbackLabel =
+        normalizedTone === 'curiosity'
+          ? 'Curiosity'
+          : normalizedTone === 'direct_benefit'
+          ? 'Direct Benefit'
+          : 'Storytime';
+      return {
+        tone: normalizedTone,
+        label: h.label?.trim() || fallbackLabel,
+        hookText,
+        compliantCaption: buildCompliantHookCaption(
+          params.campaign,
+          hookText,
+          params.sourceContext
+        ),
+      };
+    });
+
+    return {
+      hooks,
+      targetLanguage,
+      modelUsed: 'gemini-3.1-flash-lite',
+      usedGemini: true,
+    };
+  } catch {
+    return {
+      hooks: buildDeterministicHooksFallback({
+        campaign: params.campaign,
+        targetLanguage,
+        customHook: params.customHook,
+        sourceContext: params.sourceContext,
+        hookCount: params.hookCount,
+      }),
+      targetLanguage,
+      modelUsed: 'localized-template-fallback',
+      usedGemini: false,
+    };
+  }
+}
+

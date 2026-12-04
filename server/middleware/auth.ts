@@ -37,22 +37,24 @@ export interface AuthedRequest extends Request {
 }
 
 export async function verifyFirebaseBearerToken(idToken: string): Promise<User | null> {
-  if (!firebaseProjectId) return null;
+  if (!firebaseProjectId || !idToken || typeof idToken !== 'string') return null;
   try {
-    const adminApp = getApp();
+    const adminApp = getApps().length > 0 ? getApp() : initializeApp({ projectId: firebaseProjectId });
     const decoded = await getAuth(adminApp).verifyIdToken(idToken);
+    if (!decoded?.uid) return null;
+
     const uid = decoded.uid;
     const email = (decoded.email || `${uid}@firebase.user`).toLowerCase();
     const name = decoded.name || email.split('@')[0] || 'Creator';
 
     const dbSnap = getDbSnapshot();
     const existing = dbSnap.users.find((u) => u.id === uid || u.email === email);
-    if (existing) return existing;
+    if (existing?.id) return existing;
 
     // Create user record atomically on first verified Firebase sign-in
     const created = await mutateDb((db) => {
       const again = db.users.find((u) => u.id === uid || u.email === email);
-      if (again) return again;
+      if (again?.id) return again;
 
       const isFirstOrOwner =
         db.users.length === 0 || email === 'marioalexx2010@gmail.com';
@@ -86,8 +88,9 @@ export async function verifyFirebaseBearerToken(idToken: string): Promise<User |
       return newUser;
     });
 
-    return created;
-  } catch {
+    return created?.id ? created : null;
+  } catch (err) {
+    console.warn('[auth] verifyFirebaseBearerToken failed:', err instanceof Error ? err.message : err);
     return null;
   }
 }
@@ -97,37 +100,43 @@ export async function requireAuth(
   res: Response,
   next: NextFunction
 ): Promise<void> {
-  const authHeader = req.headers.authorization || '';
-  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  try {
+    const authHeader = req.headers.authorization || '';
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
 
-  if (!bearer) {
-    res.status(401).json({ error: 'Authentication required. Missing Bearer token.' });
-    return;
-  }
-
-  // 1. Try Clipfy signed HMAC session token
-  const sessionPayload = verifySessionToken(bearer);
-  if (sessionPayload) {
-    const db = getDbSnapshot();
-    const user = db.users.find((u) => u.id === sessionPayload.userId);
-    if (!user) {
-      res.status(401).json({ error: 'Session user not found.' });
+    if (!bearer) {
+      res.status(401).json({ error: 'Authentication required. Missing Bearer token.' });
       return;
     }
-    req.user = user;
-    next();
-    return;
-  }
 
-  // 2. Try Firebase Auth ID token
-  const firebaseUser = await verifyFirebaseBearerToken(bearer);
-  if (firebaseUser) {
-    req.user = firebaseUser;
-    next();
-    return;
-  }
+    // 1. Try Clipfy signed HMAC session token
+    const sessionPayload = verifySessionToken(bearer);
+    if (sessionPayload?.userId) {
+      const db = getDbSnapshot();
+      const user = db.users.find((u) => u.id === sessionPayload.userId);
+      if (!user || !user.id) {
+        res.status(401).json({ error: 'Session user not found.' });
+        return;
+      }
+      req.user = user;
+      next();
+      return;
+    }
 
-  res.status(401).json({ error: 'Invalid or expired authentication token.' });
+    // 2. Try Firebase Auth ID token
+    const firebaseUser = await verifyFirebaseBearerToken(bearer);
+    if (firebaseUser?.id) {
+      req.user = firebaseUser;
+      next();
+      return;
+    }
+
+    res.status(401).json({ error: 'Invalid or expired authentication token.' });
+  } catch (err) {
+    res.status(401).json({
+      error: err instanceof Error ? err.message : 'Authentication verification failed.',
+    });
+  }
 }
 
 export function requireAdmin(
@@ -145,3 +154,20 @@ export function requireAdmin(
   }
   next();
 }
+
+export function requireModeratorOrAdmin(
+  req: AuthedRequest,
+  res: Response,
+  next: NextFunction
+): void {
+  if (!req.user) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  if (!req.user.is_admin && !req.user.isModerator) {
+    res.status(403).json({ error: 'Moderator or Admin privileges required.' });
+    return;
+  }
+  next();
+}
+

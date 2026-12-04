@@ -620,4 +620,1234 @@ export function extractRulesDeterministically(
   for (const line of lines) {
     if (aiBanPatterns.some((rx) => rx.test(line))) {
       aiBanReasons.push(line.slice(0, 180));
-    
+    }
+  }
+
+  // Required caption phrases (including product-scoped conditional rules)
+  const requiredPhrases: RuleEntry[] = [];
+  const seenPhraseKeys = new Set<string>();
+  for (const line of lines) {
+    const parsed = parseRequiredPhraseLine(line);
+    if (!parsed) continue;
+    const key = collapseWhitespaceLower(cleanPhraseForCaption(parsed.text));
+    if (!key || seenPhraseKeys.has(key)) continue;
+    seenPhraseKeys.add(key);
+    requiredPhrases.push({
+      text: parsed.text,
+      source: sourceLabel,
+      ...(docUrl ? { docUrl } : {}),
+      ...(parsed.appliesWhenKeywords?.length
+        ? { appliesWhenKeywords: parsed.appliesWhenKeywords }
+        : {}),
+    });
+  }
+
+  // Required bio URLs
+  const requiredBioUrls: { url: string; source: string; docUrl?: string }[] = [];
+  const seenBioUrls = new Set<string>();
+  for (const line of lines) {
+    if (!/\b(bio|link\s+in\s+bio|profile\s+link|bio\s+url)\b/i.test(line)) continue;
+    const urls = line.match(/https?:\/\/[^\s"'<>\\`)\]]+/gi) || [];
+    for (const raw of urls) {
+      const cleaned = cleanExtractedUrl(raw);
+      if (!cleaned || seenBioUrls.has(cleaned.toLowerCase())) continue;
+      seenBioUrls.add(cleaned.toLowerCase());
+      requiredBioUrls.push({
+        url: cleaned,
+        source: sourceLabel,
+        ...(docUrl ? { docUrl } : {}),
+      });
+    }
+  }
+
+  // Duration bounds
+  let minClipSeconds: number | undefined;
+  let maxClipSeconds: number | undefined;
+  const rangeMatch = normalized.match(
+    /(?:between|min(?:imum)?)\s+(\d{1,3})\s*(?:s|sec|seconds?)\s+(?:and|to|-|–)\s+(?:max(?:imum)?\s+)?(\d{1,3})\s*(?:s|sec|seconds?)/i
+  );
+  if (rangeMatch) {
+    minClipSeconds = Number(rangeMatch[1]);
+    maxClipSeconds = Number(rangeMatch[2]);
+  } else {
+    const minM = normalized.match(/(?:min(?:imum)?|at\s+least)\s+(\d{1,3})\s*(?:s|sec|seconds?)/i);
+    const maxM = normalized.match(/(?:max(?:imum)?|up\s+to|under)\s+(\d{1,3})\s*(?:s|sec|seconds?)/i);
+    if (minM) minClipSeconds = Number(minM[1]);
+    if (maxM) maxClipSeconds = Number(maxM[1]);
+  }
+
+  // Prohibited & content rules
+  const prohibitedContent: RuleEntry[] = [];
+  const contentRules: RuleEntry[] = [];
+  const otherRequirements: RuleEntry[] = [];
+
+  for (const line of lines) {
+    if (line.length < 12 || line.length > 260) continue;
+    if (
+      /\b(prohibited|banned|do\s+not|must\s+not|never\s+include|no\s+watermarks?|no\s+slurs|not\s+allowed)\b/i.test(
+        line
+      )
+    ) {
+      if (prohibitedContent.length < 10) {
+        prohibitedContent.push({
+          text: line,
+          source: sourceLabel,
+          ...(docUrl ? { docUrl } : {}),
+        });
+      }
+    } else if (
+      /\b(9:16|vertical|captions?|subtitles?|audio|quality|seconds?|showcase|feature|clip\s+duration|resolution)\b/i.test(
+        line
+      )
+    ) {
+      if (contentRules.length < 10) {
+        contentRules.push({
+          text: line,
+          source: sourceLabel,
+          ...(docUrl ? { docUrl } : {}),
+        });
+      }
+    }
+  }
+
+  return {
+    aiBanned: aiBanReasons.length > 0,
+    aiBanReasons,
+    mandatoryHashtags,
+    requiredPhrases,
+    requiredBioUrls,
+    contentRules,
+    prohibitedContent,
+    otherRequirements,
+    ...(typeof minClipSeconds === 'number' ? { minClipSeconds } : {}),
+    ...(typeof maxClipSeconds === 'number' ? { maxClipSeconds } : {}),
+  };
+}
+
+export function mergeRules(
+  base: CampaignRules,
+  incoming: Partial<CampaignRules>
+): CampaignRules {
+  const aiBanReasons = Array.from(
+    new Set([...(base.aiBanReasons || []), ...(incoming.aiBanReasons || [])])
+  );
+
+  const tagMap = new Map<string, string>();
+  for (const rawTag of [
+    ...(base.mandatoryHashtags || []),
+    ...(incoming.mandatoryHashtags || []),
+  ]) {
+    const t = rawTag.startsWith('#') ? rawTag : `#${rawTag}`;
+    const lower = t.toLowerCase();
+    if (!tagMap.has(lower)) tagMap.set(lower, t);
+  }
+
+  const phraseMap = new Map<string, RuleEntry>();
+  for (const entry of [
+    ...(base.requiredPhrases || []),
+    ...(incoming.requiredPhrases || []),
+  ]) {
+    const cleanText = cleanPhraseForCaption(entry.text);
+    const key = collapseWhitespaceLower(cleanText);
+    if (!key) continue;
+    const prev = phraseMap.get(key);
+    const incomingKeywords = (entry.appliesWhenKeywords || []).filter(Boolean);
+    if (!prev) {
+      phraseMap.set(key, {
+        ...entry,
+        text: cleanText,
+        ...(incomingKeywords.length > 0 ? { appliesWhenKeywords: Array.from(new Set(incomingKeywords)) } : {}),
+      });
+    } else {
+      const mergedKeywords = Array.from(
+        new Set([...(prev.appliesWhenKeywords || []), ...incomingKeywords])
+      );
+      phraseMap.set(key, {
+        ...prev,
+        docUrl: prev.docUrl || entry.docUrl,
+        ...(mergedKeywords.length > 0 ? { appliesWhenKeywords: mergedKeywords } : {}),
+      });
+    }
+  }
+
+  const bioMap = new Map<string, { url: string; source: string; docUrl?: string }>();
+  for (const b of [...(base.requiredBioUrls || []), ...(incoming.requiredBioUrls || [])]) {
+    const key = b.url.trim().toLowerCase();
+    if (key && !bioMap.has(key)) bioMap.set(key, b);
+  }
+
+  const mergeEntryList = (a: RuleEntry[] = [], b: RuleEntry[] = []): RuleEntry[] => {
+    const map = new Map<string, RuleEntry>();
+    for (const item of [...a, ...b]) {
+      const k = collapseWhitespaceLower(item.text);
+      if (k && !map.has(k)) map.set(k, item);
+    }
+    return Array.from(map.values());
+  };
+
+  return {
+    aiBanned: Boolean(base.aiBanned || incoming.aiBanned),
+    aiBanReasons,
+    mandatoryHashtags: Array.from(tagMap.values()),
+    requiredPhrases: Array.from(phraseMap.values()),
+    requiredBioUrls: Array.from(bioMap.values()),
+    contentRules: mergeEntryList(base.contentRules, incoming.contentRules),
+    prohibitedContent: mergeEntryList(base.prohibitedContent, incoming.prohibitedContent),
+    otherRequirements: mergeEntryList(base.otherRequirements, incoming.otherRequirements),
+    minEngagementRate: incoming.minEngagementRate ?? base.minEngagementRate,
+    minClipSeconds: incoming.minClipSeconds ?? base.minClipSeconds,
+    maxClipSeconds: incoming.maxClipSeconds ?? base.maxClipSeconds,
+    audienceGeoRequirement: incoming.audienceGeoRequirement ?? base.audienceGeoRequirement,
+  };
+}
+
+export function parseCampaignStartDate(
+  html: string,
+  refDate: Date = new Date()
+): { startDate?: string; startDateIsApprox: boolean } {
+  // 1. Exact escaped or unescaped JSON timestamp inside Next.js hydration payloads
+  const jsonTsMatch = html.match(
+    /(?:\\?"|")(?:createdAt|startDate|launchedAt|publishedAt|startsAt)(?:\\?"|")\s*:\s*(?:\\?"|")(\d{4}-\d{2}-\d{2})T[^"\\]+(?:\\?"|")/i
+  );
+  if (jsonTsMatch?.[1]) {
+    return { startDate: jsonTsMatch[1], startDateIsApprox: false };
+  }
+
+  // 2. Visible relative launch dates ("Launched 1 week ago", "Launched 3 days ago", "Launched yesterday")
+  const textOnly = html
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ');
+
+  const refUtc = new Date(
+    Date.UTC(refDate.getUTCFullYear(), refDate.getUTCMonth(), refDate.getUTCDate())
+  );
+
+  if (/\b(?:launched|created|started|posted)\s+yesterday\b/i.test(textOnly)) {
+    refUtc.setUTCDate(refUtc.getUTCDate() - 1);
+    return { startDate: refUtc.toISOString().slice(0, 10), startDateIsApprox: true };
+  }
+  if (/\b(?:launched|created|started|posted)\s+today\b/i.test(textOnly)) {
+    return { startDate: refUtc.toISOString().slice(0, 10), startDateIsApprox: true };
+  }
+
+  const relMatch = textOnly.match(
+    /\b(?:launched|created|started|posted)?\s*(\d+|a|an)\s+(day|days|week|weeks|month|months|hour|hours)\s+ago\b/i
+  );
+  if (relMatch) {
+    const qty = /^a|an$/i.test(relMatch[1]) ? 1 : parseInt(relMatch[1], 10);
+    const unit = relMatch[2].toLowerCase();
+    if (Number.isFinite(qty) && qty >= 0) {
+      if (unit.startsWith('hour')) {
+        refUtc.setUTCDate(refUtc.getUTCDate() - (qty >= 12 ? 1 : 0));
+      } else if (unit.startsWith('day')) {
+        refUtc.setUTCDate(refUtc.getUTCDate() - qty);
+      } else if (unit.startsWith('week')) {
+        refUtc.setUTCDate(refUtc.getUTCDate() - qty * 7);
+      } else if (unit.startsWith('month')) {
+        refUtc.setUTCDate(refUtc.getUTCDate() - qty * 30);
+      }
+      return { startDate: refUtc.toISOString().slice(0, 10), startDateIsApprox: true };
+    }
+  }
+
+  return { startDateIsApprox: true };
+}
+
+const DISCOVERY_BOILERPLATE = new Set([
+  'googledoc',
+  'google',
+  'doc',
+  'docs',
+  'sent',
+  'apply',
+  'join',
+  'joining',
+  'viralclips',
+  'brief',
+  'briefs',
+  'campaign',
+  'campaigns',
+  'contentrewards',
+  'content',
+  'rewards',
+  'bounty',
+  'materials',
+  'material',
+  'reference',
+  'visible',
+  'once',
+  'after',
+  'dashboard',
+  'unlock',
+  'unlocked',
+  'video',
+  'videos',
+  'clip',
+  'clips',
+  'clipping',
+  'clippers',
+  'creator',
+  'creators',
+  'kitchen',
+  'appliances',
+  'x',
+  'for',
+  'the',
+  'and',
+  'with',
+  'from',
+  'your',
+  'this',
+  'that',
+  'into',
+  'you',
+  'to',
+  'in',
+  'on',
+  'of',
+  'a',
+  'an',
+]);
+
+export function stripAgencyNoiseFromTitle(title: string): string {
+  return title
+    .replace(/[®™©]/g, '')
+    .replace(/\s+[x×]\s+viral\s*clips\b.*$/i, '')
+    .replace(/\s+[x×]\s+[a-z0-9._-]*clips?\b.*$/i, '')
+    .replace(/\s+(?:clipping\s+campaign|clips\s+bounty|bounty|campaign)$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function cleanDiscoveryKeyword(raw: string): string {
+  const words = raw
+    .replace(/[®™©]/g, ' ')
+    .replace(/[#@][A-Za-z0-9_.-]+/g, ' ')
+    .replace(/[^A-Za-z0-9\s-]/g, ' ')
+    .split(/\s+/)
+    .map((w) => w.trim())
+    .filter((w) => w.length >= 2 && !DISCOVERY_BOILERPLATE.has(w.toLowerCase()));
+  return words.join(' ').trim();
+}
+
+export function buildDiscoveryQueries(
+  title: string,
+  rules: CampaignRules,
+  materials: ProvidedMaterial[],
+  summary = ''
+): string[] {
+  const queries: string[] = [];
+  const seen = new Set<string>();
+
+  const pushQuery = (q: string) => {
+    const trimmed = q.replace(/\s+/g, ' ').trim();
+    if (!trimmed) return;
+    const lower = trimmed.toLowerCase();
+    if (seen.has(lower)) return;
+    seen.add(lower);
+    queries.push(trimmed);
+  };
+
+  for (const tag of rules.mandatoryHashtags || []) {
+    const normalizedTag = tag.startsWith('#') ? tag : `#${tag}`;
+    pushQuery(normalizedTag);
+  }
+
+  for (const mat of materials || []) {
+    if (mat.type === 'Example Account' || mat.type === 'Example Channel') {
+      const m = mat.label.match(/@[A-Za-z0-9._-]+/);
+      if (m?.[0]) pushQuery(m[0]);
+    }
+  }
+
+  if (queries.length === 0) {
+    const baseTitle = cleanDiscoveryKeyword(stripAgencyNoiseFromTitle(title));
+    const contextText = [
+      summary,
+      ...(rules.contentRules || []).map((r) => r.text),
+    ].join(' ');
+
+    // Detect proper multi-word brand/topic phrases (e.g. "Shark Ninja", "Tom Segura")
+    const properPairs = contextText.match(/\b[A-Z][a-zA-Z0-9]+\s+[A-Z][a-zA-Z0-9]+\b/g) || [];
+    for (const pair of properPairs) {
+      const cleanedPair = cleanDiscoveryKeyword(pair);
+      if (cleanedPair.split(/\s+/).length >= 2) {
+        pushQuery(cleanedPair);
+      }
+    }
+
+    if (baseTitle) {
+      pushQuery(`${baseTitle} review`);
+      pushQuery(baseTitle);
+    }
+
+    const cleanedSummary = cleanDiscoveryKeyword(contextText);
+    if (cleanedSummary) {
+      const firstWords = cleanedSummary.split(/\s+/).slice(0, 3).join(' ');
+      if (firstWords) pushQuery(firstWords);
+    }
+  }
+
+  return queries.slice(0, 8);
+}
+
+export function isValidVideoPostUrl(
+  rawUrl: string,
+  platform?: CandidateVideo['platform']
+): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /\s/.test(trimmed)) return false;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+  const p = parsed.pathname;
+
+  if (platform === 'Instagram Reels' || host === 'instagram.com' || host === 'instagr.am') {
+    return /^\/(?:reel|reels|p|tv)\/[a-zA-Z0-9_-]{4,}/i.test(p);
+  }
+  if (platform === 'TikTok' || host === 'tiktok.com' || host.endsWith('.tiktok.com')) {
+    return /\/video\/\d{6,}/.test(p);
+  }
+  if (
+    platform === 'YouTube Shorts' ||
+    host === 'youtube.com' ||
+    host === 'm.youtube.com' ||
+    host === 'youtu.be'
+  ) {
+    if (host === 'youtu.be') return /^\/[a-zA-Z0-9_-]{6,}/.test(p);
+    return /^\/shorts\/[a-zA-Z0-9_-]{6,}/.test(p) || p.startsWith('/watch');
+  }
+
+  return false;
+}
+
+type RawCandidate = Omit<
+  CandidateVideo,
+  'engagementRate' | 'verificationTier' | 'matchExplanation'
+>;
+
+export function verifyAndRankVideos(
+  rawVideos: RawCandidate[],
+  rules: CampaignRules,
+  startDate?: string,
+  startDateIsApprox = true,
+  campaignContext?: { title?: string; summary?: string }
+): {
+  videos: CandidateVideo[];
+  platformStats: PlatformStats[];
+  kpis: CampaignKPIs;
+} {
+  const sorted = [...rawVideos].sort((a, b) => {
+    if (b.views !== a.views) return b.views - a.views;
+    return b.likes - a.likes;
+  });
+
+  const mandatoryLower = (rules.mandatoryHashtags || []).map((t) =>
+    (t.startsWith('#') ? t : `#${t}`).toLowerCase()
+  );
+
+  const prohibitedTerms: string[] = [];
+  for (const p of rules.prohibitedContent || []) {
+    const quoted = p.text.match(/["“]([^"”]{2,40})["”]/g) || [];
+    for (const q of quoted) {
+      prohibitedTerms.push(q.replace(/["“”]/g, '').toLowerCase());
+    }
+  }
+
+  const contextStr = [
+    campaignContext?.title || '',
+    campaignContext?.summary || '',
+    ...(rules.contentRules || []).map((r) => r.text),
+  ]
+    .join(' ')
+    .toLowerCase();
+  const isKitchenBeautyNinja =
+    /\bninja\b/.test(contextStr) &&
+    /\b(shark|kitchen|beauty|appliance|appliances|cafe|creami|barista|cryoglow)\b/.test(
+      contextStr
+    );
+
+  let startMs: number | null = null;
+  if (startDate) {
+    const parsed = Date.parse(`${startDate.slice(0, 10)}T00:00:00Z`);
+    if (Number.isFinite(parsed)) {
+      startMs = startDateIsApprox ? parsed - 2 * 86_400_000 : parsed;
+    }
+  }
+
+  const videos: CandidateVideo[] = sorted.map((v) => {
+    const views = Math.max(0, Number(v.views) || 0);
+    const likes = Math.max(0, Number(v.likes) || 0);
+    const comments = Math.max(0, Number(v.comments) || 0);
+    const engagementRate =
+      views > 0 ? Number((((likes + comments) / views) * 100).toFixed(1)) : 0;
+
+    const candidateText = `${v.caption || ''} ${(v.hashtags || []).join(' ')}`;
+    const lowerText = candidateText.toLowerCase();
+
+    const rejectionReasons: string[] = [];
+
+    // 1. Date check
+    if (startMs !== null && v.publishedAt) {
+      const pubMs = Date.parse(v.publishedAt);
+      if (Number.isFinite(pubMs) && pubMs < startMs) {
+        rejectionReasons.push(`Posted before campaign launch (${v.publishedAt.slice(0, 10)})`);
+      }
+    }
+
+    // 2. Off-topic homonym filter (e.g., Kawasaki Ninja motorcycles or Naruto anime vs Shark Ninja appliances)
+    if (
+      isKitchenBeautyNinja &&
+      /\b(kawasaki|zx6r|zx10r|motorcycle|highway\s+pull|naruto|shinobi|anime|manga)\b/i.test(
+        lowerText
+      ) &&
+      !/\b(shark|kitchen|beauty|creami|barista|cafe|cryoglow|appliance)\b/i.test(lowerText)
+    ) {
+      rejectionReasons.push('Off-topic homonym mismatch (non-brand category)');
+    }
+
+    // 3. Prohibited quoted terms
+    for (const bad of prohibitedTerms) {
+      if (bad && lowerText.includes(bad)) {
+        rejectionReasons.push(`Contains prohibited term "${bad}"`);
+      }
+    }
+
+    // 4. Mandatory hashtags (ANY brief hashtag)
+    if (mandatoryLower.length > 0) {
+      const vidTags = new Set([
+        ...(v.hashtags || []).map((t) => (t.startsWith('#') ? t : `#${t}`).toLowerCase()),
+        ...(lowerText.match(/#[a-z0-9_]+/g) || []),
+      ]);
+      const hasAnyTag = mandatoryLower.some(
+        (tag) => vidTags.has(tag) || lowerText.includes(tag)
+      );
+      if (!hasAnyTag) {
+        rejectionReasons.push('Missing mandatory campaign hashtag');
+      }
+    }
+
+    if (rejectionReasons.length > 0) {
+      return {
+        ...v,
+        views,
+        likes,
+        comments,
+        engagementRate,
+        verificationTier: 'rejected',
+        matchExplanation: rejectionReasons.join('; '),
+        rejectionReason: rejectionReasons.join('; '),
+      };
+    }
+
+    // 5. Product-scoped conditional required phrases
+    const applicablePhrases = selectApplicablePhrases(
+      rules.requiredPhrases || [],
+      candidateText
+    );
+    const normalizedCandidate = collapseWhitespaceLower(stripDiacritics(candidateText));
+    const compactCandidate = compactForMatch(candidateText);
+    const missingPhrases: string[] = [];
+
+    for (const phrase of applicablePhrases) {
+      const cleanPhrase = cleanPhraseForCaption(phrase.text);
+      const normPhrase = collapseWhitespaceLower(stripDiacritics(cleanPhrase));
+      const compPhrase = compactForMatch(cleanPhrase);
+      const matched =
+        (normPhrase.length > 0 && normalizedCandidate.includes(normPhrase)) ||
+        (compPhrase.length > 0 && compactCandidate.includes(compPhrase));
+      if (!matched) {
+        missingPhrases.push(cleanPhrase);
+      }
+    }
+
+    if (missingPhrases.length > 0) {
+      return {
+        ...v,
+        views,
+        likes,
+        comments,
+        engagementRate,
+        verificationTier: 'tag_date_near_match',
+        matchExplanation: `Matches campaign tags & launch date; missing required caption phrase: ${missingPhrases.join(', ')}`,
+      };
+    }
+
+    return {
+      ...v,
+      views,
+      likes,
+      comments,
+      engagementRate,
+      verificationTier: 'full_brief_match',
+      matchExplanation:
+        applicablePhrases.length > 0
+          ? 'Matches campaign tags, launch window, and all applicable brief phrases'
+          : 'Matches campaign tags, launch window, and brief rules',
+    };
+  });
+
+  const platforms: PlatformStats['platform'][] = [
+    'TikTok',
+    'YouTube Shorts',
+    'Instagram Reels',
+  ];
+  const platformStats: PlatformStats[] = platforms.map((platform) => {
+    const subset = videos.filter((v) => v.platform === platform);
+    const matchedTagsDateCount = subset.filter(
+      (v) => v.verificationTier !== 'rejected'
+    ).length;
+    const passedFullBriefCount = subset.filter(
+      (v) => v.verificationTier === 'full_brief_match'
+    ).length;
+    return {
+      platform,
+      status: 'done',
+      foundCount: subset.length,
+      matchedTagsDateCount,
+      passedFullBriefCount,
+    };
+  });
+
+  const qualifying = videos
+    .filter((v) => v.verificationTier !== 'rejected')
+    .sort((a, b) => b.views - a.views);
+
+  const bestVideoViews = qualifying[0]?.views ?? 0;
+  const viewsToBeat5th =
+    qualifying.length >= 5
+      ? qualifying[4].views
+      : qualifying[qualifying.length - 1]?.views ?? 0;
+
+  let medianViews = 0;
+  if (qualifying.length > 0) {
+    const mid = Math.floor(qualifying.length / 2);
+    medianViews =
+      qualifying.length % 2 === 1
+        ? qualifying[mid].views
+        : Math.round((qualifying[mid - 1].views + qualifying[mid].views) / 2);
+  }
+
+  const withPositiveViews = qualifying.filter((v) => v.views > 0);
+  const avgEngagement =
+    withPositiveViews.length > 0
+      ? Number(
+          (
+            withPositiveViews.reduce((acc, v) => acc + v.engagementRate, 0) /
+            withPositiveViews.length
+          ).toFixed(1)
+        )
+      : 0;
+
+  return {
+    videos,
+    platformStats,
+    kpis: {
+      viewsToBeat5th,
+      medianViews,
+      bestVideoViews,
+      avgEngagement,
+    },
+  };
+}
+
+export function runPreflightCheck(
+  campaign: Campaign,
+  input: PreflightCheckInput
+): PreflightResult {
+  const items: PreflightChecklistItem[] = [];
+  const caption = (input.draftCaption || '').trim();
+  const lowerCaption = caption.toLowerCase();
+  const rules = campaign.rules;
+
+  let suggested = caption;
+
+  // 1. Mandatory hashtags
+  if (rules.mandatoryHashtags.length > 0) {
+    const presentTags = rules.mandatoryHashtags.filter((t) =>
+      lowerCaption.includes((t.startsWith('#') ? t : `#${t}`).toLowerCase())
+    );
+    const passed = presentTags.length > 0;
+    if (!passed) {
+      const toAdd = rules.mandatoryHashtags[0];
+      suggested = `${suggested} ${toAdd}`.trim();
+    }
+    items.push({
+      id: 'pf_hashtags',
+      label: 'Mandatory Campaign Hashtags',
+      passed,
+      severity: passed ? 'pass' : 'fail',
+      detail: passed
+        ? `Included ${presentTags.join(', ')}`
+        : `Include at least one brief hashtag (${rules.mandatoryHashtags.join(', ')})`,
+    });
+  }
+
+  // 2. Product-scoped required caption phrases
+  const applicablePhrases = selectApplicablePhrases(rules.requiredPhrases || [], caption);
+  const normCaption = collapseWhitespaceLower(stripDiacritics(caption));
+  const compCaption = compactForMatch(caption);
+  const missingPhrases: string[] = [];
+
+  for (const phrase of applicablePhrases) {
+    const clean = cleanPhraseForCaption(phrase.text);
+    const matched =
+      normCaption.includes(collapseWhitespaceLower(stripDiacritics(clean))) ||
+      compCaption.includes(compactForMatch(clean));
+    if (!matched) {
+      missingPhrases.push(clean);
+      suggested = `${suggested} ${clean}`.trim();
+    }
+  }
+
+  if (applicablePhrases.length > 0) {
+    items.push({
+      id: 'pf_phrases',
+      label: 'Required Caption Phrases',
+      passed: missingPhrases.length === 0,
+      severity: missingPhrases.length === 0 ? 'pass' : 'fail',
+      detail:
+        missingPhrases.length === 0
+          ? 'All applicable caption phrases included'
+          : `Missing required phrase(s): ${missingPhrases.join(', ')}`,
+    });
+  }
+
+  // 3. Required bio URLs
+  if (rules.requiredBioUrls.length > 0) {
+    const cleanBio = (input.bioUrl || '').trim().toLowerCase();
+    const matchedBio = rules.requiredBioUrls.some((b) => {
+      const target = b.url.trim().toLowerCase().replace(/^https?:\/\/(www\.)?/, '');
+      return cleanBio.includes(target);
+    });
+    items.push({
+      id: 'pf_bio',
+      label: 'Required Bio URL',
+      passed: matchedBio,
+      severity: matchedBio ? 'pass' : 'fail',
+      detail: matchedBio
+        ? 'Bio link matches brief requirement'
+        : `Set account bio URL to ${rules.requiredBioUrls[0].url}`,
+    });
+  }
+
+  // 4. Duration bounds
+  if (typeof rules.minClipSeconds === 'number' || typeof rules.maxClipSeconds === 'number') {
+    const dur = Number(input.clipDurationSeconds) || 0;
+    const minOk = typeof rules.minClipSeconds === 'number' ? dur >= rules.minClipSeconds : true;
+    const maxOk = typeof rules.maxClipSeconds === 'number' ? dur <= rules.maxClipSeconds : true;
+    const durOk = minOk && maxOk;
+    items.push({
+      id: 'pf_duration',
+      label: 'Clip Duration Window',
+      passed: durOk,
+      severity: durOk ? 'pass' : 'fail',
+      detail: durOk
+        ? `${dur}s is within brief runtime limits`
+        : `Duration (${dur}s) must be between ${rules.minClipSeconds ?? 0}s and ${rules.maxClipSeconds ?? 'unlimited'}s`,
+    });
+  }
+
+  // 5. AI Footage policy
+  if (rules.aiBanned) {
+    const aiOk = Boolean(input.usesOriginalFootageOnly);
+    items.push({
+      id: 'pf_ai_ban',
+      label: 'Original Footage Compliance (AI Banned)',
+      passed: aiOk,
+      severity: aiOk ? 'pass' : 'fail',
+      detail: aiOk
+        ? 'Confirmed original creator footage only'
+        : 'This campaign bans generative AI footage — confirm original creator footage only.',
+    });
+  }
+
+  const passedCount = items.filter((i) => i.passed).length;
+  const overallPassed = items.every((i) => i.passed);
+
+  return {
+    overallPassed,
+    scoreLabel: `${passedCount}/${items.length} checks passed`,
+    items,
+    suggestedCompliantCaption: suggested,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Direct .mp4 Extraction & Crayo API Helpers
+// ---------------------------------------------------------------------------
+
+export function extractYouTubeVideoId(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    if (host === 'youtu.be') {
+      const id = parsed.pathname.split('/').filter(Boolean)[0];
+      return id && /^[a-zA-Z0-9_-]{6,}$/.test(id) ? id : null;
+    }
+    if (host === 'youtube.com' || host === 'm.youtube.com') {
+      if (parsed.pathname.startsWith('/shorts/')) {
+        const id = parsed.pathname.split('/')[2];
+        return id && /^[a-zA-Z0-9_-]{6,}$/.test(id) ? id : null;
+      }
+      const v = parsed.searchParams.get('v');
+      return v && /^[a-zA-Z0-9_-]{6,}$/.test(v) ? v : null;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function isSocialWebpageUrl(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl.trim()).hostname.toLowerCase().replace(/^www\./, '');
+    return (
+      host === 'youtube.com' ||
+      host === 'm.youtube.com' ||
+      host === 'youtu.be' ||
+      host === 'tiktok.com' ||
+      host.endsWith('.tiktok.com') ||
+      host === 'instagram.com' ||
+      host === 'instagr.am'
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeApifyActorId(rawActorId: string): string {
+  const trimmed = rawActorId.trim().replace(/\//g, '~');
+  if (!trimmed || !/^[a-zA-Z0-9._~-]+$/.test(trimmed)) {
+    throw new Error('Invalid Apify Actor ID format.');
+  }
+  return trimmed;
+}
+
+export function pickBestApifyMp4Url(items: unknown): string | null {
+  if (!Array.isArray(items) || items.length === 0) return null;
+
+  for (const rawItem of items) {
+    if (!rawItem || typeof rawItem !== 'object') continue;
+    const item = rawItem as Record<string, unknown>;
+
+    const medias = Array.isArray(item.medias) ? item.medias : [];
+    const mp4Medias = medias
+      .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object'))
+      .filter((m) => {
+        const u = typeof m.url === 'string' ? m.url : '';
+        const ext = typeof m.extension === 'string' ? m.extension.toLowerCase() : '';
+        return u.startsWith('http') && (ext === 'mp4' || /\.mp4(\?|$)/i.test(u));
+      });
+
+    if (mp4Medias.length > 0) {
+      const noWm = mp4Medias.find((m) =>
+        /no_watermark|hd/i.test(String(m.quality || ''))
+      );
+      return String((noWm || mp4Medias[0]).url);
+    }
+
+    for (const candidateKey of ['videoUrl', 'downloadUrl', 'mp4Url']) {
+      const val = item[candidateKey];
+      if (typeof val === 'string' && val.startsWith('http') && !isSocialWebpageUrl(val)) {
+        return val;
+      }
+    }
+  }
+  return null;
+}
+
+export function pickProgressiveMp4FromYoutubePlayer(json: unknown): string | null {
+  if (!json || typeof json !== 'object') return null;
+  const streamingData = (json as { streamingData?: { formats?: unknown[] } }).streamingData;
+  const formats = Array.isArray(streamingData?.formats) ? streamingData.formats : [];
+
+  const mp4Formats = formats
+    .filter((f): f is { url?: string; mimeType?: string; bitrate?: number } =>
+      Boolean(f && typeof f === 'object')
+    )
+    .filter(
+      (f) =>
+        typeof f.url === 'string' &&
+        f.url.startsWith('http') &&
+        typeof f.mimeType === 'string' &&
+        f.mimeType.toLowerCase().includes('video/mp4')
+    )
+    .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+
+  return mp4Formats[0]?.url || null;
+}
+
+export function pickTikwmMp4Url(json: unknown): string | null {
+  if (!json || typeof json !== 'object') return null;
+  const record = json as { code?: number; data?: { play?: string; hdplay?: string } };
+  if (record.code !== 0 || !record.data) return null;
+  const raw = record.data.hdplay || record.data.play;
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('/')) {
+    return `https://www.tikwm.com${trimmed}`;
+  }
+  return trimmed.startsWith('http') ? trimmed : null;
+}
+
+export const INSTAGRAM_GRAPHQL_DOC_ID = '8845758582119845';
+
+export function extractInstagramShortcode(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+    if (host !== 'instagram.com' && host !== 'instagr.am') return null;
+    const match = parsed.pathname.match(/\/(?:reel|reels|p|tv)\/([a-zA-Z0-9_-]+)/i);
+    return match?.[1] || null;
+  } catch {
+    return null;
+  }
+}
+
+export function pickInstagramGraphqlMp4Url(json: unknown): string | null {
+  if (!json || typeof json !== 'object') return null;
+  const data = (json as { data?: { xdt_shortcode_media?: Record<string, unknown> | null } })
+    .data;
+  const media = data?.xdt_shortcode_media;
+  if (!media || typeof media !== 'object') return null;
+
+  const isPlayable = (url: unknown): url is string =>
+    typeof url === 'string' && url.startsWith('http') && !isSocialWebpageUrl(url);
+
+  if (isPlayable(media.video_url)) return media.video_url;
+
+  if (Array.isArray(media.video_versions)) {
+    for (const v of media.video_versions) {
+      if (v && typeof v === 'object' && isPlayable((v as { url?: unknown }).url)) {
+        return (v as { url: string }).url;
+      }
+    }
+  }
+
+  const sidecar = media.edge_sidecar_to_children as
+    | { edges?: Array<{ node?: Record<string, unknown> }> }
+    | undefined;
+  for (const edge of sidecar?.edges || []) {
+    if (edge?.node && isPlayable(edge.node.video_url)) {
+      return edge.node.video_url;
+    }
+  }
+
+  return null;
+}
+
+export function extractInstagramEmbedMp4Url(html: string): string | null {
+  const jsonMatch = html.match(/"video_url"\s*:\s*"((?:\\.|[^"\\])+)"/);
+  if (jsonMatch?.[1]) {
+    const unescaped = jsonMatch[1]
+      .replace(/\\\//g, '/')
+      .replace(/\\u0026/g, '&')
+      .replace(/&amp;/g, '&');
+    if (unescaped.startsWith('http') && !isSocialWebpageUrl(unescaped)) {
+      return unescaped;
+    }
+  }
+
+  const videoTagMatch = html.match(/<video[^>]+src=["']([^"']+)["']/i);
+  if (videoTagMatch?.[1]) {
+    const src = videoTagMatch[1].replace(/&amp;/g, '&');
+    if (src.startsWith('http') && !isSocialWebpageUrl(src)) {
+      return src;
+    }
+  }
+
+  return null;
+}
+
+export function extractInstagramMetaMp4Url(
+  html: string,
+  baseUrl?: string
+): string | null {
+  const metaRegex = /<meta\s+([^>]+)>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = metaRegex.exec(html)) !== null) {
+    const attrs = match[1];
+    const propMatch =
+      attrs.match(/(?:property|name)=["']([^"']+)["']/i)?.[1]?.toLowerCase() || '';
+    if (propMatch !== 'og:video' && propMatch !== 'og:video:secure_url' && propMatch !== 'twitter:player:stream') {
+      continue;
+    }
+    const contentMatch = attrs.match(/content=["']([^"']+)["']/i)?.[1];
+    if (!contentMatch) continue;
+    const decoded = contentMatch.replace(/&amp;/g, '&').trim();
+    if (!decoded) continue;
+
+    if (decoded.startsWith('/') && baseUrl) {
+      try {
+        return new URL(decoded, baseUrl).toString();
+      } catch {
+        continue;
+      }
+    }
+    if (decoded.startsWith('http') && !isSocialWebpageUrl(decoded)) {
+      return decoded;
+    }
+  }
+  return null;
+}
+
+export const DEFAULT_CRAYO_BASE_URL = 'https://api.crayo.ai';
+
+export function normalizeCrayoBaseUrl(raw?: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return DEFAULT_CRAYO_BASE_URL;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('Invalid Crayo API Base URL.');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Crayo API Base URL must start with http:// or https://.');
+  }
+  return parsed.origin;
+}
+
+export function parseCrayoApiError(
+  json: unknown,
+  status: number
+): { code?: string; message: string } {
+  if (json && typeof json === 'object') {
+    const errObj = (json as { error?: { code?: unknown; message?: unknown } }).error;
+    if (errObj && typeof errObj === 'object') {
+      const code = typeof errObj.code === 'string' ? errObj.code : undefined;
+      const msg = typeof errObj.message === 'string' ? errObj.message : undefined;
+      if (code && msg) return { code, message: `${code}: ${msg}` };
+      if (msg) return { ...(code ? { code } : {}), message: msg };
+    }
+  }
+  return { message: `Crayo API responded HTTP ${status}.` };
+}
+
+export function shouldUseCrayoAutoClip(durationSeconds?: number): boolean {
+  if (typeof durationSeconds !== 'number' || !Number.isFinite(durationSeconds)) {
+    return false;
+  }
+  return durationSeconds >= 60 && durationSeconds <= 3600;
+}
+
+export function buildCrayoProjectPayload(params: {
+  title: string;
+  assetId: string;
+  durationSeconds?: number;
+  aspectRatio?: string;
+  hookText?: string;
+  captionStyle?: string;
+}): {
+  title: string;
+  aspect_ratio: string;
+  scenes: { asset_id: string; start_ms: number; end_ms: number; fit: 'cover' | 'contain' }[];
+  texts?: { text: string; start_ms: number; end_ms: number }[];
+} {
+  const aspect = params.aspectRatio || '9:16';
+  const totalMs = Math.max(1000, Math.round((params.durationSeconds ?? 30) * 1000));
+  const fit: 'cover' | 'contain' = aspect === '9:16' ? 'cover' : 'contain';
+  const cleanHook = (params.hookText || '').trim().slice(0, 120);
+
+  return {
+    title: params.title.slice(0, 120),
+    aspect_ratio: aspect,
+    scenes: [
+      {
+        asset_id: params.assetId,
+        start_ms: 0,
+        end_ms: totalMs,
+        fit,
+      },
+    ],
+    ...(cleanHook
+      ? {
+          texts: [
+            {
+              text: cleanHook,
+              start_ms: 0,
+              end_ms: Math.min(3500, totalMs),
+            },
+          ],
+        }
+      : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// SaaS ROI Radar, Earnings, Economics & Brief Language Helpers
+// ---------------------------------------------------------------------------
+
+export function calculateCampaignOpportunityScore(params: {
+  budgetRemaining?: number;
+  budgetRemainingPercent?: number;
+  cpmRate?: number;
+  viewsToBeatTop5?: number;
+  aiBanned?: boolean;
+}): number {
+  const budgetUsd = Math.max(0, Number(params.budgetRemaining ?? 2500));
+  const cpm = Math.max(0.1, Number(params.cpmRate ?? 1.5));
+  const viewsToBeat = Math.max(0, Number(params.viewsToBeatTop5 ?? 150_000));
+  const budgetPct =
+    typeof params.budgetRemainingPercent === 'number'
+      ? Math.max(0, Math.min(100, params.budgetRemainingPercent))
+      : budgetUsd > 0
+      ? 70
+      : 10;
+
+  // Budget component (0-35 pts)
+  const budgetScore =
+    Math.min(25, (Math.log10(budgetUsd + 10) / 4.7) * 25) +
+    (budgetPct / 100) * 10;
+
+  // CPM payout efficiency (0-35 pts)
+  const cpmScore = Math.min(35, (cpm / 4.0) * 35);
+
+  // Competition inverse score: lower #5 views-to-beat yields higher score (0-30 pts)
+  let compScore = 30;
+  if (viewsToBeat > 0) {
+    // 10k views -> ~28 pts, 150k -> ~17 pts, 1M+ -> ~5 pts
+    const logVal = Math.log10(Math.max(1000, viewsToBeat));
+    compScore = Math.max(4, Math.min(30, Math.round(38 - (logVal - 3) * 8.5)));
+  }
+
+  const aiPenalty = params.aiBanned ? -4 : 0;
+  return Math.max(5, Math.min(100, Math.round(budgetScore + cpmScore + compScore + aiPenalty)));
+}
+
+export function extractCampaignEconomicsFromHtml(html: string): {
+  cpmRate: number;
+  maxPayoutPerClip: number;
+  budgetRemaining: number;
+  budgetRemainingPercent: number;
+} {
+  const cleanText = html
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ');
+
+  const parseMoney = (raw?: string): number | null => {
+    if (!raw) return null;
+    const num = Number(raw.replace(/,/g, ''));
+    return Number.isFinite(num) && num >= 0 ? num : null;
+  };
+
+  // Look for JSON hydration numbers first, then visible dollar copy
+  const cpmJson = html.match(/"(?:cpm|rpm|payoutPer1k|ratePer1000Views)"\s*:\s*(\d+(?:\.\d+)?)/i);
+  const cpmText = cleanText.match(/\$\s*(\d+(?:\.\d{1,2})?)\s*(?:\/\s*1k|\s*per\s*1,?000|\s*cpm)/i);
+  const cpmRate = parseMoney(cpmJson?.[1] || cpmText?.[1]) ?? 1.5;
+
+  const maxJson = html.match(/"(?:maxPayout|maxPayoutPerClip|payoutCap)"\s*:\s*(\d+(?:\.\d+)?)/i);
+  const maxText = cleanText.match(/max(?:imum)?\s*payout[^$]{0,20}\$\s*([\d,]+(?:\.\d{1,2})?)/i);
+  const maxPayoutPerClip = parseMoney(maxJson?.[1] || maxText?.[1]) ?? 500;
+
+  const remJson = html.match(/"(?:budgetRemaining|remainingBudget)"\s*:\s*(\d+(?:\.\d+)?)/i);
+  const remText = cleanText.match(/(?:remaining|left)\s*(?:budget)?[^$]{0,20}\$\s*([\d,]+(?:\.\d{1,2})?)/i);
+  const totJson = html.match(/"(?:totalBudget|budget)"\s*:\s*(\d+(?:\.\d+)?)/i);
+  const totText = cleanText.match(/(?:total\s*)?budget[^$]{0,20}\$\s*([\d,]+(?:\.\d{1,2})?)/i);
+
+  const totalBudget = parseMoney(totJson?.[1] || totText?.[1]) ?? 5000;
+  const budgetRemaining = parseMoney(remJson?.[1] || remText?.[1]) ?? Math.round(totalBudget * 0.65);
+  const budgetRemainingPercent =
+    totalBudget > 0
+      ? Math.max(0, Math.min(100, Math.round((budgetRemaining / totalBudget) * 100)))
+      : 65;
+
+  return {
+    cpmRate: Number(cpmRate.toFixed(2)),
+    maxPayoutPerClip: Math.round(maxPayoutPerClip),
+    budgetRemaining: Math.round(budgetRemaining),
+    budgetRemainingPercent,
+  };
+}
+
+export function calculateEstimatedEarnings(
+  views: number,
+  cpmRate: number,
+  maxPayoutPerClip: number
+): number {
+  const safeViews = Math.max(0, Number(views) || 0);
+  const safeCpm = Math.max(0, Number(cpmRate) || 0);
+  const cap = Number(maxPayoutPerClip) > 0 ? Number(maxPayoutPerClip) : Infinity;
+  const raw = Math.min(cap, (safeViews / 1000) * safeCpm);
+  return Number(raw.toFixed(2));
+}
+
+export function detectBriefLanguage(text: string): string {
+  const sample = (text || '').toLowerCase();
+  if (!sample.trim()) return 'English';
+
+  const frenchHits = (
+    sample.match(/\b(légende|legende|obligatoire|dispositif|médical|pour|avec|vous|dans|vidéo|clipper|uniquement)\b/g) ||
+    []
+  ).length;
+  const spanishHits = (
+    sample.match(/\b(obligatorio|leyenda|para|con|usted|español|contenido|prohibido|enlace|perfil)\b/g) ||
+    []
+  ).length;
+  const germanHits = (
+    sample.match(/\b(pflicht|beschreibung|für|nicht|erlaubt|inhalt|video|mindestens)\b/g) || []
+  ).length;
+  const portugueseHits = (
+    sample.match(/\b(obrigatório|legenda|você|para|conteúdo|proibido|vídeo|perfil)\b/g) || []
+  ).length;
+
+  const scores: [string, number][] = [
+    ['French', frenchHits],
+    ['Spanish', spanishHits],
+    ['German', germanHits],
+    ['Portuguese', portugueseHits],
+  ];
+  scores.sort((a, b) => b[1] - a[1]);
+  return scores[0][1] >= 2 ? scores[0][0] : 'English';
+}
+
+export function buildRadarCampaignSummary(c: Campaign): import('./types').RadarCampaign {
+  const viewsToBeatTop5 = c.viewsToBeatTop5 ?? c.kpis?.viewsToBeat5th ?? 0;
+  const budgetRemaining = c.budgetRemaining ?? 2500;
+  const budgetRemainingPercent = c.budgetRemainingPercent ?? 65;
+  const cpmRate = c.cpmRate ?? 1.5;
+  const maxPayoutPerClip = c.maxPayoutPerClip ?? 500;
+  const opportunityScore =
+    typeof c.opportunityScore === 'number'
+      ? c.opportunityScore
+      : calculateCampaignOpportunityScore({
+          budgetRemaining,
+          budgetRemainingPercent,
+          cpmRate,
+          viewsToBeatTop5,
+          aiBanned: c.rules?.aiBanned,
+        });
+
+  return {
+    id: c.id,
+    crCampaignId: c.crCampaignId,
+    url: c.url,
+    title: c.title,
+    summary: c.summary,
+    opportunityScore,
+    budgetRemaining,
+    budgetRemainingPercent,
+    cpmRate,
+    maxPayoutPerClip,
+    viewsToBeatTop5,
+    aiBanned: Boolean(c.rules?.aiBanned),
+    mandatoryHashtags: c.rules?.mandatoryHashtags || [],
+    adminPinnedNote: c.adminPinnedNote,
+    adminOverrideHashtags: c.adminOverrideHashtags,
+    adminBudgetStatus: c.adminBudgetStatus,
+    cachedAt: c.cachedAt || c.updatedAt,
+  };
+}
+
+

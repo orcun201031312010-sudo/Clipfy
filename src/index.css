@@ -11,6 +11,7 @@
     color: #fafafa;
     font-size: 14px;
     line-height: 1.5;
+    overflow-x: hidden;
   }
 
   h1, h2, h3, h4, .font-display {
@@ -21,6 +22,66 @@
     font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
     font-variant-numeric: tabular-nums;
   }
+}
+
+/* Spatial Dark-Mode Cyber Grid & Radial Aurora Mesh */
+.spatial-cyber-grid {
+  background-image:
+    linear-gradient(to right, rgba(255, 255, 255, 0.03) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.03) 1px, transparent 1px);
+  background-size: 48px 48px;
+  mask-image: radial-gradient(ellipse 85% 70% at 50% 15%, #000 40%, transparent 100%);
+}
+
+.spatial-aurora {
+  background:
+    radial-gradient(circle at 18% 12%, rgba(6, 182, 212, 0.14) 0%, transparent 42%),
+    radial-gradient(circle at 82% 18%, rgba(16, 185, 129, 0.1) 0%, transparent 40%),
+    radial-gradient(circle at 50% 88%, rgba(6, 182, 212, 0.08) 0%, transparent 48%);
+}
+
+/* Subtle organic grain overlay */
+.spatial-noise {
+  background-image: radial-gradient(rgba(255, 255, 255, 0.04) 0.5px, transparent 0.5px);
+  background-size: 16px 16px;
+}
+
+/* Magnetic CTA shimmer sweep */
+@keyframes shimmerSweep {
+  0% {
+    transform: translateX(-120%) skewX(-18deg);
+  }
+  100% {
+    transform: translateX(220%) skewX(-18deg);
+  }
+}
+
+.btn-shimmer {
+  position: relative;
+  overflow: hidden;
+}
+
+.btn-shimmer::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    rgba(255, 255, 255, 0.28),
+    transparent
+  );
+  transform: translateX(-120%) skewX(-18deg);
+  pointer-events: none;
+}
+
+.btn-shimmer:hover::after {
+  animation: shimmerSweep 0.85s ease-out;
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
 /* Custom subtle dark scrollbars */

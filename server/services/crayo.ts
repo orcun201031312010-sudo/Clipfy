@@ -8,7 +8,13 @@ import {
   parseCrayoApiError,
   shouldUseCrayoAutoClip,
 } from '../../shared/engine';
-import { appendActivity, getDbSnapshot, mutateDb, UPLOADS_DIR } from '../db';
+import {
+  appendActivity,
+  appendCreditLedger,
+  getDbSnapshot,
+  mutateDb,
+  UPLOADS_DIR,
+} from '../db';
 import { decryptSecret } from '../vault';
 
 export interface CrayoAccountInfo {
@@ -384,13 +390,24 @@ async function markJobFailedWithRefund(params: {
       job.stageMessage = undefined;
     }
     if (targetUser && job && job.creditCharged > 0) {
-      targetUser.credits += job.creditCharged;
+      const refund = job.creditCharged;
+      targetUser.credits += refund;
+      targetUser.totalSpentCredits = Math.max(
+        0,
+        (targetUser.totalSpentCredits ?? 0) - refund
+      );
       appendActivity(db, {
         userId: params.userId,
         type: 'credit_refund',
-        title: 'Automatic 1-Credit Refund Issued',
-        detail: `Refunded ${job.creditCharged} credit because Crayo AI failed: ${params.errorMessage}`,
-        creditsDelta: job.creditCharged,
+        title: `Automatic ${refund}-Credit Refund Issued`,
+        detail: `Refunded ${refund} credit(s) because Crayo AI failed: ${params.errorMessage}`,
+        creditsDelta: refund,
+      });
+      appendCreditLedger(db, {
+        userId: params.userId,
+        delta: refund,
+        reason: `Automatic Crayo AI refund: ${params.errorMessage.slice(0, 120)}`,
+        campaignId: job.campaignId,
       });
       job.creditCharged = 0;
     }
@@ -533,6 +550,7 @@ export function scheduleCrayoPipeline(params: {
           hookText: params.customHook || params.generatedCaption,
           captionStyle: params.captionStyle,
         });
+        delete (projectPayload as any).aspect_ratio;
 
         const created = await crayoRequest<{
           success: boolean;

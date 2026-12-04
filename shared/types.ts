@@ -5,13 +5,94 @@ export interface RemixDefaults {
   autoIncludeRequiredCaption: boolean;
 }
 
+export interface BotSessionEntry {
+  id: string;
+  label: string;
+  cookiesEncrypted: string;
+  cookieSummary: string;
+  status: 'active' | 'expired' | 'rate_limited';
+  lastCheckedAt?: string;
+  lastError?: string;
+  successCount: number;
+}
+
+export type PublicBotSessionEntry = Omit<BotSessionEntry, 'cookiesEncrypted'>;
+
+export interface ChannelKit {
+  id: string;
+  name: string;
+  platform: 'tiktok' | 'youtube' | 'instagram';
+  handle: string;
+  niche: string;
+  bioUrl: string;
+  isDefault?: boolean;
+}
+
+export interface RemixBlueprint {
+  id: string;
+  name: string;
+  aspectRatio: '9:16' | '1:1' | '16:9';
+  captionStyle: 'bold_hormozi' | 'clean_minimal' | 'neon_pop';
+  hookTone: 'curiosity' | 'controversial' | 'storytime' | 'direct_benefit';
+  targetLanguage: string;
+}
+
+export interface CreditLedgerEntry {
+  id: string;
+  userId: string;
+  delta: number;
+  reason: string;
+  campaignId?: string;
+  createdAt: string;
+}
+
+export interface PublishedClip {
+  id: string;
+  userId: string;
+  campaignId: string;
+  campaignTitle: string;
+  channelKitId?: string;
+  platform: 'tiktok' | 'youtube' | 'instagram';
+  postUrl: string;
+  views: number;
+  likes: number;
+  cpmRate: number;
+  maxPayoutPerClip: number;
+  estimatedEarnings: number;
+  lastSyncedAt: string;
+  createdAt: string;
+}
+
+export interface RadarCampaign {
+  id: string;
+  crCampaignId: string;
+  url: string;
+  title: string;
+  summary: string;
+  opportunityScore: number;
+  budgetRemaining: number;
+  budgetRemainingPercent?: number;
+  cpmRate: number;
+  maxPayoutPerClip: number;
+  viewsToBeatTop5: number;
+  aiBanned: boolean;
+  mandatoryHashtags: string[];
+  adminPinnedNote?: string;
+  adminOverrideHashtags?: string[];
+  adminBudgetStatus?: string;
+  cachedAt: string;
+  isPublicDiscovery?: boolean;
+}
+
 export interface User {
   id: string;
   email: string;
   name: string;
   passwordHash: string;
   is_admin: boolean;
+  isModerator?: boolean;
   credits: number;
+  totalSpentCredits?: number;
   personalCrCookiesEncrypted?: string;
   personalCrCookieSummary?: string;
   personalCrStatus: 'not_connected' | 'connected' | 'expired';
@@ -19,13 +100,23 @@ export interface User {
   crayoKeyMasked?: string;
   crayoBaseUrl?: string;
   remixDefaults: RemixDefaults;
+  channelKits?: ChannelKit[];
+  remixBlueprints?: RemixBlueprint[];
   createdAt: string;
 }
 
 export type PublicUser = Omit<
   User,
   'passwordHash' | 'personalCrCookiesEncrypted' | 'crayoApiKeyEncrypted'
->;
+> & {
+  remixedCount?: number;
+};
+
+export interface SystemTelemetry {
+  geminiCalls: number;
+  crayoJobs: number;
+  cacheHits: number;
+}
 
 export interface SystemConfig {
   youtubeApiKeyEncrypted?: string;
@@ -38,6 +129,9 @@ export interface SystemConfig {
   botStatusMessage?: string;
   auto_join_enabled: boolean;
   lastBotJoinAt?: string;
+  botPool?: BotSessionEntry[];
+  researchCooldownSeconds?: number;
+  telemetry?: SystemTelemetry;
 }
 
 export interface ProvidedMaterial {
@@ -139,6 +233,17 @@ export interface Campaign {
   platformStats: PlatformStats[];
   videos: CandidateVideo[];
   kpis: CampaignKPIs;
+  opportunityScore?: number;
+  budgetRemaining?: number;
+  budgetRemainingPercent?: number;
+  cpmRate?: number;
+  maxPayoutPerClip?: number;
+  viewsToBeatTop5?: number;
+  adminPinnedNote?: string;
+  adminOverrideHashtags?: string[];
+  adminBudgetStatus?: string;
+  cachedAt?: string;
+  servedFromCache?: boolean;
   updatedAt: string;
 }
 
@@ -162,6 +267,10 @@ export interface RemixJob {
   captionCompliant: boolean;
   errorMessage?: string;
   creditCharged: number;
+  hookTone?: string;
+  targetLanguage?: string;
+  aspectRatio?: '9:16' | '1:1' | '16:9';
+  captionStyle?: 'bold_hormozi' | 'clean_minimal' | 'neon_pop';
   createdAt: string;
 }
 
@@ -220,7 +329,11 @@ export interface AdminOverview {
     botCookieSummary?: string;
     auto_join_enabled: boolean;
     lastBotJoinAt?: string;
+    researchCooldownSeconds: number;
+    telemetry: SystemTelemetry;
   };
+  botPool: PublicBotSessionEntry[];
+  cachedCampaigns: RadarCampaign[];
   totalCampaigns: number;
   totalRemixJobs: number;
 }

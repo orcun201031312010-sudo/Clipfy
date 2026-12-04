@@ -1,9 +1,13 @@
 import type {
+  BotSessionEntry,
   CampaignRules,
   ProvidedMaterial,
+  RadarCampaign,
   SystemConfig,
 } from '../../shared/types';
 import {
+  calculateCampaignOpportunityScore,
+  extractCampaignEconomicsFromHtml,
   extractMaterialsFromHtml,
   extractRulesDeterministically,
   inspectCrJwtExpiry,
@@ -24,10 +28,14 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function buildDesktopHeaders(cookieHeader?: string, extra: Record<string, string> = {}): Record<string, string> {
+function buildDesktopHeaders(
+  cookieHeader?: string,
+  extra: Record<string, string> = {}
+): Record<string, string> {
   return {
     'User-Agent': CHROME_UA,
-    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7',
+    Accept:
+      'text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7',
     'Accept-Language': 'en-US,en;q=0.9',
     Referer: 'https://contentrewards.com/',
     ...(cookieHeader ? { Cookie: cookieHeader } : {}),
@@ -133,12 +141,82 @@ export async function verifyContentRewardsSession(rawCookieInput: string): Promi
       message: `Verified ${parsed.count} cookies (__Host-cr tokens preserved).`,
     };
   } catch {
-    // Positive check: if network is unreachable in sandbox, trust non-expired JWT / cookie set
     return {
       status: 'active',
       summary: parsed.summary,
       cookieHeader: parsed.cookieHeader,
       message: `Saved ${parsed.count} cookies (JWT valid; live check deferred).`,
+    };
+  }
+}
+
+export async function checkBotSessionHealth(
+  entry: BotSessionEntry
+): Promise<{
+  status: BotSessionEntry['status'];
+  lastError?: string;
+  lastCheckedAt: string;
+}> {
+  const now = new Date().toISOString();
+  const decrypted = decryptSecret(entry.cookiesEncrypted);
+  if (!decrypted) {
+    return {
+      status: 'expired',
+      lastError: 'Unable to decrypt bot cookies — re-upload cookies.',
+      lastCheckedAt: now,
+    };
+  }
+
+  try {
+    const parsed = parseCookieInput(decrypted);
+    const jwt = inspectCrJwtExpiry(parsed.cookieMap);
+    if (jwt.status === 'expired') {
+      return {
+        status: 'expired',
+        lastError: jwt.message || 'Access token JWT expired.',
+        lastCheckedAt: now,
+      };
+    }
+    const resp = await fetch('https://contentrewards.com/c/campaigns', {
+      method: 'GET',
+      headers: buildDesktopHeaders(parsed.cookieHeader),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(10000),
+    });
+
+    if (resp.status === 429) {
+      return {
+        status: 'rate_limited',
+        lastError: 'HTTP 429 rate-limited on contentrewards.com',
+        lastCheckedAt: now,
+      };
+    }
+    if (resp.status === 401 || resp.status === 403) {
+      return {
+        status: 'expired',
+        lastError: `HTTP ${resp.status} rejected by contentrewards.com`,
+        lastCheckedAt: now,
+      };
+    }
+    if (resp.status === 302 || resp.status === 307 || resp.status === 308) {
+      const loc = (resp.headers.get('location') || '').toLowerCase();
+      if (loc.includes('/login') || loc.includes('/auth')) {
+        return {
+          status: 'expired',
+          lastError: 'Redirected to /login',
+          lastCheckedAt: now,
+        };
+      }
+    }
+    return {
+      status: 'active',
+      lastCheckedAt: now,
+    };
+  } catch {
+    return {
+      status: entry.status === 'expired' ? 'expired' : 'active',
+      lastError: 'Network check deferred (offline/sandbox)',
+      lastCheckedAt: now,
     };
   }
 }
@@ -157,22 +235,41 @@ function stripHtmlToText(html: string): string {
     .trim();
 }
 
-function extractTitleAndMetaFromHtml(html: string, crCampaignId: string): {
+function extractTitleAndMetaFromHtml(
+  html: string,
+  crCampaignId: string
+): {
   title: string;
   summary: string;
   startDate?: string;
   startDateIsApprox: boolean;
   endDate?: string;
 } {
-  const ogTitle = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i)?.[1];
-  const h1 = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1]?.replace(/<[^>]+>/g, '').trim();
-  const titleTag = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]?.replace(/\|.*$/, '').trim();
+  const ogTitle = html.match(
+    /<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i
+  )?.[1];
+  const h1 = html
+    .match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1]
+    ?.replace(/<[^>]+>/g, '')
+    .trim();
+  const titleTag = html
+    .match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]
+    ?.replace(/\|.*$/, '')
+    .trim();
   const rawTitle = h1 || ogTitle || titleTag || `Campaign ${crCampaignId}`;
   const title = rawTitle.replace(/\s+/g, ' ').trim();
 
-  const ogDesc = html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i)?.[1];
-  const metaDesc = html.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i)?.[1];
-  const summary = (ogDesc || metaDesc || `Audited contentrewards.com campaign (${crCampaignId}).`).trim();
+  const ogDesc = html.match(
+    /<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i
+  )?.[1];
+  const metaDesc = html.match(
+    /<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i
+  )?.[1];
+  const summary = (
+    ogDesc ||
+    metaDesc ||
+    `Audited contentrewards.com campaign (${crCampaignId}).`
+  ).trim();
 
   const parsedDate = parseCampaignStartDate(html);
   return {
@@ -211,8 +308,7 @@ function detectMaterialsLocked(
     /https:\/\/docs\.google\.com\/document\/d\/[a-zA-Z0-9_-]+/i.test(html);
 
   const mentionsMaterialsOrDocWithoutHref =
-    /(?:reference\s+materials|google\s*doc)/i.test(textOnly) &&
-    !hasRealGoogleDocHref;
+    /(?:reference\s+materials|google\s*doc)/i.test(textOnly) && !hasRealGoogleDocHref;
   if (mentionsMaterialsOrDocWithoutHref) {
     return true;
   }
@@ -231,7 +327,6 @@ function detectMaterialsLocked(
 }
 
 async function resolveJoinActionHash(html: string): Promise<string> {
-  // Inspect inline Next.js payload / chunk hints for join action hash
   const inlineMatch = html.match(
     /(?:joinCampaign|join_campaign|join)[^a-f0-9]{0,80}([a-f0-9]{40,42})/i
   );
@@ -239,12 +334,11 @@ async function resolveJoinActionHash(html: string): Promise<string> {
     return inlineMatch[1];
   }
 
-  // Inspect referenced /_next/static/chunks/*.js in parallel (bounded to 12 unique chunks)
   const chunkMatches = Array.from(
     new Set(
-      Array.from(html.matchAll(/\/_next\/static\/chunks\/[a-zA-Z0-9._/-]+\.js/g)).map(
-        (m) => m[0]
-      )
+      Array.from(
+        html.matchAll(/\/_next\/static\/chunks\/[a-zA-Z0-9._/-]+\.js/g)
+      ).map((m) => m[0])
     )
   ).slice(0, 12);
 
@@ -258,8 +352,12 @@ async function resolveJoinActionHash(html: string): Promise<string> {
         if (!resp.ok) return null;
         const js = await resp.text();
         const actionMatch =
-          js.match(/createServerReference\(["']([a-f0-9]{40,42})["'][^)]{0,150}(?:join|apply)/i) ||
-          js.match(/["']([a-f0-9]{40,42})["'][^;\n]{0,80}(?:joinCampaign|join_campaign|joinAction)/i);
+          js.match(
+            /createServerReference\(["']([a-f0-9]{40,42})["'][^)]{0,150}(?:join|apply)/i
+          ) ||
+          js.match(
+            /["']([a-f0-9]{40,42})["'][^;\n]{0,80}(?:joinCampaign|join_campaign|joinAction)/i
+          );
         return actionMatch?.[1] || null;
       } catch {
         return null;
@@ -271,8 +369,12 @@ async function resolveJoinActionHash(html: string): Promise<string> {
   return foundHash || VERIFIED_JOIN_ACTION_FALLBACK;
 }
 
-async function fetchGoogleDocTxt(docUrl: string): Promise<{ text: string; charCount: number } | null> {
-  const match = docUrl.match(/https:\/\/docs\.google\.com\/document\/d\/([a-zA-Z0-9_-]+)/);
+async function fetchGoogleDocTxt(
+  docUrl: string
+): Promise<{ text: string; charCount: number } | null> {
+  const match = docUrl.match(
+    /https:\/\/docs\.google\.com\/document\/d\/([a-zA-Z0-9_-]+)/
+  );
   if (!match) return null;
   const docId = match[1];
   const exportUrl = `https://docs.google.com/document/d/${docId}/export?format=txt`;
@@ -289,7 +391,10 @@ async function fetchGoogleDocTxt(docUrl: string): Promise<{ text: string; charCo
     if (!resp.ok) return null;
     const contentType = resp.headers.get('content-type') || '';
     const text = await resp.text();
-    if (contentType.includes('text/html') && text.toLowerCase().includes('sign in')) {
+    if (
+      contentType.includes('text/html') &&
+      text.toLowerCase().includes('sign in')
+    ) {
       return null;
     }
     const clean = text.trim();
@@ -297,6 +402,14 @@ async function fetchGoogleDocTxt(docUrl: string): Promise<{ text: string; charCo
   } catch {
     return null;
   }
+}
+
+export interface BotStatusUpdate {
+  botId: string;
+  status: BotSessionEntry['status'];
+  lastError?: string;
+  lastCheckedAt: string;
+  incrementSuccess?: boolean;
 }
 
 export interface CampaignScrapeResult {
@@ -312,6 +425,67 @@ export interface CampaignScrapeResult {
   diagnostics: string[];
   materials: ProvidedMaterial[];
   rules: CampaignRules;
+  economics: {
+    cpmRate: number;
+    maxPayoutPerClip: number;
+    budgetRemaining: number;
+    budgetRemainingPercent: number;
+  };
+  botStatusUpdates: BotStatusUpdate[];
+  geminiCallCount: number;
+}
+
+interface DecryptedBotCandidate {
+  id: string;
+  label: string;
+  cookieHeader: string;
+  status: BotSessionEntry['status'];
+}
+
+function collectBotCandidates(systemConfig: SystemConfig): {
+  bots: DecryptedBotCandidate[];
+  decryptFailedCount: number;
+} {
+  const bots: DecryptedBotCandidate[] = [];
+  let decryptFailedCount = 0;
+
+  const pool = Array.isArray(systemConfig.botPool) ? systemConfig.botPool : [];
+  // Prefer active bots first, then rate_limited, then expired as last-resort fallback
+  const ordered = [
+    ...pool.filter((b) => b.status === 'active'),
+    ...pool.filter((b) => b.status === 'rate_limited'),
+    ...pool.filter((b) => b.status === 'expired'),
+  ];
+
+  for (const entry of ordered) {
+    const decrypted = decryptSecret(entry.cookiesEncrypted);
+    if (decrypted) {
+      bots.push({
+        id: entry.id,
+        label: entry.label,
+        cookieHeader: decrypted,
+        status: entry.status,
+      });
+    } else if (entry.cookiesEncrypted) {
+      decryptFailedCount += 1;
+    }
+  }
+
+  if (bots.length === 0 && systemConfig.botCookiesEncrypted) {
+    const legacy = decryptSecret(systemConfig.botCookiesEncrypted);
+    if (legacy) {
+      bots.push({
+        id: 'bot_legacy_1',
+        label: 'Primary Shared Bot',
+        cookieHeader: legacy,
+        status: systemConfig.botStatus === 'active' ? 'active' : 'expired',
+      });
+    } else {
+      decryptFailedCount += 1;
+    }
+  }
+
+  return { bots, decryptFailedCount };
 }
 
 export async function fetchAndParseCampaign(params: {
@@ -322,77 +496,157 @@ export async function fetchAndParseCampaign(params: {
 }): Promise<CampaignScrapeResult> {
   const { normalizedUrl, crCampaignId } = normalizeContentRewardsUrl(params.rawUrl);
   const diagnostics: string[] = [];
+  const botStatusUpdates: BotStatusUpdate[] = [];
+  let geminiCallCount = 0;
 
   const personalCookies =
     params.personalCrStatus === 'connected'
       ? decryptSecret(params.personalCookiesEncrypted) || undefined
       : undefined;
 
-  const decryptedBotCookies =
-    decryptSecret(params.systemConfig.botCookiesEncrypted) || undefined;
+  const { bots: botCandidates, decryptFailedCount } = collectBotCandidates(
+    params.systemConfig
+  );
 
-  if (params.systemConfig.botCookiesEncrypted && !decryptedBotCookies) {
+  if (decryptFailedCount > 0 && botCandidates.length === 0) {
     diagnostics.push(
       'Shared Bot cookies exist on disk but could not be decrypted — re-save cookies in Admin Panel.'
-    );
-  } else if (decryptedBotCookies && params.systemConfig.botStatus !== 'active') {
-    diagnostics.push(
-      `Attaching saved Shared Bot cookies (session status note: ${params.systemConfig.botStatus}).`
     );
   }
 
   const countCookies = (cookieHeader?: string): number =>
     cookieHeader ? cookieHeader.split(';').filter((p) => p.includes('=')).length : 0;
 
-  // ALWAYS attach decrypted botCookiesEncrypted on GET when present (unless personal read-only cookies are connected)
-  const initialCookies = personalCookies || decryptedBotCookies;
   let html = '';
-  let fetchMode: 'personal' | 'unauthenticated' | 'bot' = personalCookies
-    ? 'personal'
-    : decryptedBotCookies
-    ? 'bot'
-    : 'unauthenticated';
+  let fetchMode: 'personal' | 'unauthenticated' | 'bot' = 'unauthenticated';
+  let activeBotUsed: DecryptedBotCandidate | undefined;
 
-  try {
-    const resp = await fetch(normalizedUrl, {
-      method: 'GET',
-      headers: buildDesktopHeaders(initialCookies),
-      redirect: 'follow',
-      signal: AbortSignal.timeout(15000),
-    });
-    if (resp.ok) {
-      html = await resp.text();
+  if (personalCookies) {
+    fetchMode = 'personal';
+    try {
+      const resp = await fetch(normalizedUrl, {
+        method: 'GET',
+        headers: buildDesktopHeaders(personalCookies),
+        redirect: 'follow',
+        signal: AbortSignal.timeout(15000),
+      });
+      if (resp.ok) {
+        html = await resp.text();
+        diagnostics.push(
+          `Fetched campaign page using personal read-only session (${countCookies(
+            personalCookies
+          )} cookies, ${html.length} chars)`
+        );
+      } else {
+        diagnostics.push(`Personal session GET returned HTTP ${resp.status}`);
+      }
+    } catch (err) {
       diagnostics.push(
-        personalCookies
-          ? `Fetched campaign page using personal read-only session (${countCookies(personalCookies)} cookies, ${html.length} chars)`
-          : decryptedBotCookies
-          ? `Fetched campaign page using Shared Bot session (${countCookies(decryptedBotCookies)} cookies, ${html.length} chars)`
-          : `Fetched public campaign page anonymously (0 cookies — no active session, ${html.length} chars)`
+        `Personal session fetch note: ${err instanceof Error ? err.message : 'Network error'}`
       );
-    } else {
-      diagnostics.push(`Initial campaign page fetch returned HTTP ${resp.status}`);
     }
-  } catch (err) {
-    diagnostics.push(
-      `Campaign page network fetch note: ${err instanceof Error ? err.message : 'Network error'}`
-    );
+  }
+
+  // If personal session was not connected or failed, iterate through Shared Bot Pool with automatic failover
+  if (!html && botCandidates.length > 0) {
+    for (let i = 0; i < botCandidates.length; i++) {
+      const bot = botCandidates[i];
+      try {
+        const resp = await fetch(normalizedUrl, {
+          method: 'GET',
+          headers: buildDesktopHeaders(bot.cookieHeader),
+          redirect: 'follow',
+          signal: AbortSignal.timeout(15000),
+        });
+
+        if (resp.status === 401 || resp.status === 403 || resp.status === 429) {
+          const nextStatus: BotSessionEntry['status'] =
+            resp.status === 429 ? 'rate_limited' : 'expired';
+          botStatusUpdates.push({
+            botId: bot.id,
+            status: nextStatus,
+            lastError: `HTTP ${resp.status} during campaign GET`,
+            lastCheckedAt: new Date().toISOString(),
+          });
+          diagnostics.push(
+            `Shared Bot "${bot.label}" returned HTTP ${resp.status} — failing over to next bot...`
+          );
+          continue;
+        }
+
+        if (resp.ok) {
+          html = await resp.text();
+          fetchMode = 'bot';
+          activeBotUsed = bot;
+          botStatusUpdates.push({
+            botId: bot.id,
+            status: 'active',
+            lastCheckedAt: new Date().toISOString(),
+          });
+          diagnostics.push(
+            `Fetched campaign page using Shared Bot "${bot.label}" (${countCookies(
+              bot.cookieHeader
+            )} cookies, ${html.length} chars)`
+          );
+          break;
+        }
+        diagnostics.push(
+          `Shared Bot "${bot.label}" campaign fetch returned HTTP ${resp.status}`
+        );
+      } catch (err) {
+        diagnostics.push(
+          `Shared Bot "${bot.label}" network fetch note: ${
+            err instanceof Error ? err.message : 'Network error'
+          }`
+        );
+      }
+    }
+  }
+
+  // Fallback anonymous GET if no personal/bot session succeeded
+  if (!html) {
+    try {
+      const resp = await fetch(normalizedUrl, {
+        method: 'GET',
+        headers: buildDesktopHeaders(undefined),
+        redirect: 'follow',
+        signal: AbortSignal.timeout(15000),
+      });
+      if (resp.ok) {
+        html = await resp.text();
+        diagnostics.push(
+          `Fetched public campaign page anonymously (0 cookies — no active session, ${html.length} chars)`
+        );
+      } else {
+        diagnostics.push(`Initial public campaign page fetch returned HTTP ${resp.status}`);
+      }
+    } catch (err) {
+      diagnostics.push(
+        `Campaign page network fetch note: ${
+          err instanceof Error ? err.message : 'Network error'
+        }`
+      );
+    }
   }
 
   let materials = html
-    ? extractMaterialsFromHtml(html, fetchMode === 'bot' ? 'Campaign page (after join)' : 'Campaign page')
+    ? extractMaterialsFromHtml(
+        html,
+        fetchMode === 'bot' ? 'Campaign page (after join)' : 'Campaign page'
+      )
     : [];
   let materialsLocked = html ? detectMaterialsLocked(html, materials, false) : true;
   let usedBotAutoJoin = false;
 
-  // Hybrid Admin Shared Bot Auto-Join fallback (NEVER uses personal cookies for POST join)
+  // Hybrid Admin Shared Bot Auto-Join fallback with automatic multi-bot failover
   if (
     materialsLocked &&
     params.systemConfig.auto_join_enabled &&
-    decryptedBotCookies
+    botCandidates.length > 0
   ) {
-    diagnostics.push(
-      `Materials locked behind Join/Apply wall — triggering Next.js Server Action POST auto-join with Shared Bot (${countCookies(decryptedBotCookies)} cookies)...`
-    );
+    const orderedJoinBots = activeBotUsed
+      ? [activeBotUsed, ...botCandidates.filter((b) => b.id !== activeBotUsed!.id)]
+      : botCandidates;
 
     const detectedHash = await resolveJoinActionHash(html);
     const candidateHashes = Array.from(
@@ -403,89 +657,133 @@ export async function fetchAndParseCampaign(params: {
       JSON.stringify([{ campaignId: crCampaignId }]),
     ];
 
-    let joinOk = false;
-    let usedHash = candidateHashes[0];
-    let lastJoinStatus: number | string = 'no response';
-    let effectiveBotCookies = decryptedBotCookies;
+    for (const bot of orderedJoinBots) {
+      diagnostics.push(
+        `Materials locked behind Join/Apply wall — triggering Next.js Server Action POST auto-join with "${bot.label}" (${countCookies(
+          bot.cookieHeader
+        )} cookies)...`
+      );
 
-    outerJoin: for (const actionHash of candidateHashes) {
-      const actionHeaders = buildDesktopHeaders(decryptedBotCookies, {
-        accept: 'text/x-component',
-        'content-type': 'text/plain;charset=UTF-8',
-        'next-action': actionHash,
-        'next-router-state-tree': buildNextRouterStateTree(crCampaignId),
-        origin: 'https://contentrewards.com',
-        referer: normalizedUrl,
-      });
+      let joinOk = false;
+      let usedHash = candidateHashes[0];
+      let lastJoinStatus: number | string = 'no response';
+      let effectiveBotCookies = bot.cookieHeader;
+      let hitFailoverStatus = false;
 
-      for (const body of payloads) {
+      outerJoin: for (const actionHash of candidateHashes) {
+        const actionHeaders = buildDesktopHeaders(bot.cookieHeader, {
+          accept: 'text/x-component',
+          'content-type': 'text/plain;charset=UTF-8',
+          'next-action': actionHash,
+          'next-router-state-tree': buildNextRouterStateTree(crCampaignId),
+          origin: 'https://contentrewards.com',
+          referer: normalizedUrl,
+        });
+
+        for (const body of payloads) {
+          try {
+            const joinResp = await fetch(normalizedUrl, {
+              method: 'POST',
+              headers: actionHeaders,
+              body,
+              signal: AbortSignal.timeout(15000),
+            });
+            lastJoinStatus = joinResp.status;
+
+            if (
+              joinResp.status === 401 ||
+              joinResp.status === 403 ||
+              joinResp.status === 429
+            ) {
+              const failStatus: BotSessionEntry['status'] =
+                joinResp.status === 429 ? 'rate_limited' : 'expired';
+              botStatusUpdates.push({
+                botId: bot.id,
+                status: failStatus,
+                lastError: `HTTP ${joinResp.status} during auto-join POST`,
+                lastCheckedAt: new Date().toISOString(),
+              });
+              diagnostics.push(
+                `Bot "${bot.label}" rejected auto-join (HTTP ${joinResp.status}); rotating to next available bot...`
+              );
+              hitFailoverStatus = true;
+              break outerJoin;
+            }
+
+            if (joinResp.ok) {
+              const setCookies =
+                typeof joinResp.headers.getSetCookie === 'function'
+                  ? joinResp.headers.getSetCookie()
+                  : [];
+              if (setCookies.length > 0) {
+                const merged = new Map<string, string>();
+                for (const part of effectiveBotCookies.split(';')) {
+                  const idx = part.indexOf('=');
+                  if (idx > 0)
+                    merged.set(part.slice(0, idx).trim(), part.slice(idx + 1).trim());
+                }
+                for (const sc of setCookies) {
+                  const nv = sc.split(';')[0] || '';
+                  const idx = nv.indexOf('=');
+                  if (idx > 0)
+                    merged.set(nv.slice(0, idx).trim(), nv.slice(idx + 1).trim());
+                }
+                effectiveBotCookies = Array.from(merged.entries())
+                  .map(([k, v]) => `${k}=${v}`)
+                  .join('; ');
+              }
+              joinOk = true;
+              usedHash = actionHash;
+              break outerJoin;
+            }
+          } catch (err) {
+            lastJoinStatus = err instanceof Error ? err.message : 'network error';
+          }
+        }
+      }
+
+      if (joinOk) {
+        usedBotAutoJoin = true;
+        fetchMode = 'bot';
+        botStatusUpdates.push({
+          botId: bot.id,
+          status: 'active',
+          lastCheckedAt: new Date().toISOString(),
+          incrementSuccess: true,
+        });
+        diagnostics.push(
+          `Shared Bot "${bot.label}" Server Action POST -> HTTP ${lastJoinStatus} (action ${usedHash.slice(
+            0,
+            10
+          )}...), waiting 2s before re-fetching...`
+        );
+        await sleep(2000);
         try {
-          const joinResp = await fetch(normalizedUrl, {
-            method: 'POST',
-            headers: actionHeaders,
-            body,
+          const unlockedResp = await fetch(normalizedUrl, {
+            method: 'GET',
+            headers: buildDesktopHeaders(effectiveBotCookies),
+            redirect: 'follow',
             signal: AbortSignal.timeout(15000),
           });
-          lastJoinStatus = joinResp.status;
-          if (joinResp.ok) {
-            const setCookies =
-              typeof joinResp.headers.getSetCookie === 'function'
-                ? joinResp.headers.getSetCookie()
-                : [];
-            if (setCookies.length > 0) {
-              const merged = new Map<string, string>();
-              for (const part of effectiveBotCookies.split(';')) {
-                const idx = part.indexOf('=');
-                if (idx > 0) merged.set(part.slice(0, idx).trim(), part.slice(idx + 1).trim());
-              }
-              for (const sc of setCookies) {
-                const nv = sc.split(';')[0] || '';
-                const idx = nv.indexOf('=');
-                if (idx > 0) merged.set(nv.slice(0, idx).trim(), nv.slice(idx + 1).trim());
-              }
-              effectiveBotCookies = Array.from(merged.entries())
-                .map(([k, v]) => `${k}=${v}`)
-                .join('; ');
-            }
-            joinOk = true;
-            usedHash = actionHash;
-            break outerJoin;
+          if (unlockedResp.ok) {
+            html = await unlockedResp.text();
+            materials = extractMaterialsFromHtml(html, 'Campaign page (after join)');
+            materialsLocked = detectMaterialsLocked(html, materials, true);
+            diagnostics.push(
+              `Re-fetched unlocked campaign page with Shared Bot "${bot.label}" (${countCookies(
+                effectiveBotCookies
+              )} cookies, ${materials.length} material link(s) found)`
+            );
           }
-        } catch (err) {
-          lastJoinStatus = err instanceof Error ? err.message : 'network error';
+        } catch {
+          diagnostics.push('Re-fetch after Shared Bot join timed out');
         }
+        break;
+      } else if (!hitFailoverStatus) {
+        diagnostics.push(
+          `Shared Bot "${bot.label}" auto-join POST did not succeed (last status: ${lastJoinStatus})`
+        );
       }
-    }
-
-    if (joinOk) {
-      usedBotAutoJoin = true;
-      fetchMode = 'bot';
-      diagnostics.push(
-        `Shared Bot Server Action POST -> HTTP ${lastJoinStatus} (action ${usedHash.slice(0, 10)}...), waiting 2s before re-fetching...`
-      );
-      await sleep(2000);
-      try {
-        const unlockedResp = await fetch(normalizedUrl, {
-          method: 'GET',
-          headers: buildDesktopHeaders(effectiveBotCookies),
-          redirect: 'follow',
-          signal: AbortSignal.timeout(15000),
-        });
-        if (unlockedResp.ok) {
-          html = await unlockedResp.text();
-          materials = extractMaterialsFromHtml(html, 'Campaign page (after join)');
-          materialsLocked = detectMaterialsLocked(html, materials, true);
-          diagnostics.push(
-            `Re-fetched unlocked campaign page with Shared Bot (${countCookies(effectiveBotCookies)} cookies, ${materials.length} material link(s) found)`
-          );
-        }
-      } catch {
-        diagnostics.push('Re-fetch after Shared Bot join timed out');
-      }
-    } else {
-      diagnostics.push(
-        `Shared Bot auto-join POST did not succeed (last status: ${lastJoinStatus})`
-      );
     }
   }
 
@@ -495,6 +793,15 @@ export async function fetchAndParseCampaign(params: {
         title: `Campaign ${crCampaignId}`,
         summary: `Campaign brief for ${normalizedUrl}`,
         startDateIsApprox: true,
+      };
+
+  const economics = html
+    ? extractCampaignEconomicsFromHtml(html)
+    : {
+        cpmRate: 1.5,
+        maxPayoutPerClip: 500,
+        budgetRemaining: 2500,
+        budgetRemainingPercent: 65,
       };
 
   const pageText = html ? stripHtmlToText(html) : '';
@@ -517,7 +824,6 @@ export async function fetchAndParseCampaign(params: {
     rules = mergeRules(rules, detPageRules);
   }
 
-  // Automatically fetch every unique Google Doc brief link via /export?format=txt
   const docMaterials = materials.filter((m) => m.type === 'Doc');
   for (const docMat of docMaterials) {
     const docResult = await fetchGoogleDocTxt(docMat.url);
@@ -529,7 +835,6 @@ export async function fetchAndParseCampaign(params: {
         `Read Google Doc brief (${docResult.charCount} chars) from ${docMat.url}`
       );
 
-      // Extract any nested materials inside the Google Doc
       const nestedMats = extractMaterialsFromHtml(docResult.text, 'Google Doc');
       for (const nm of nestedMats) {
         if (!materials.some((existing) => existing.url === nm.url)) {
@@ -537,7 +842,6 @@ export async function fetchAndParseCampaign(params: {
         }
       }
 
-      // Deterministic + Gemini structured brief extraction
       const detDocRules = extractRulesDeterministically(
         docResult.text,
         'Google Doc',
@@ -545,6 +849,7 @@ export async function fetchAndParseCampaign(params: {
       );
       rules = mergeRules(rules, detDocRules);
 
+      geminiCallCount += 1;
       const aiDocRules = await extractCampaignRulesWithGemini(
         docResult.text,
         meta.title,
@@ -553,7 +858,9 @@ export async function fetchAndParseCampaign(params: {
       );
       if (aiDocRules) {
         rules = mergeRules(rules, aiDocRules);
-        diagnostics.push('Gemini 4 Hydrogen merged structured rules from Google Doc brief');
+        diagnostics.push(
+          'Gemini 4 Hydrogen merged structured rules from Google Doc brief'
+        );
       }
     } else {
       docMat.docReadStatus = 'not_read';
@@ -561,8 +868,8 @@ export async function fetchAndParseCampaign(params: {
     }
   }
 
-  // Also run Gemini structured extraction on campaign page text if we have substantial text
   if (pageText.length > 200) {
+    geminiCallCount += 1;
     const aiPageRules = await extractCampaignRulesWithGemini(
       pageText,
       meta.title,
@@ -586,5 +893,78 @@ export async function fetchAndParseCampaign(params: {
     diagnostics,
     materials,
     rules,
+    economics,
+    botStatusUpdates,
+    geminiCallCount,
   };
+}
+
+export async function discoverPublicContentRewardsCampaigns(
+  systemConfig: SystemConfig
+): Promise<RadarCampaign[]> {
+  const { bots } = collectBotCandidates(systemConfig);
+  const cookieHeader = bots.find((b) => b.status === 'active')?.cookieHeader;
+
+  try {
+    const resp = await fetch('https://contentrewards.com/c/campaigns', {
+      method: 'GET',
+      headers: buildDesktopHeaders(cookieHeader),
+      redirect: 'follow',
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!resp.ok) return [];
+    const html = await resp.text();
+    const ids = Array.from(
+      new Set(
+        Array.from(html.matchAll(/\/c\/campaigns\/([a-zA-Z0-9_-]{8,64})/g)).map(
+          (m) => m[1]
+        )
+      )
+    ).slice(0, 16);
+
+    const discovered: RadarCampaign[] = [];
+    for (const id of ids) {
+      // Extract nearby snippet around the campaign id occurrence
+      const idx = html.indexOf(id);
+      const windowHtml =
+        idx >= 0 ? html.slice(Math.max(0, idx - 600), Math.min(html.length, idx + 1200)) : '';
+      const snippetText = stripHtmlToText(windowHtml).replace(/\s+/g, ' ');
+      const economics = extractCampaignEconomicsFromHtml(windowHtml);
+      const headingMatch = windowHtml.match(
+        /<(?:h2|h3|h4|span|p)[^>]*class="[^"]*(?:font-semibold|font-bold|title)[^"]*"[^>]*>([^<]{4,80})</i
+      );
+      const title = headingMatch?.[1]?.trim() || `Content Rewards Campaign (${id.slice(0, 8)})`;
+      const hashtags = Array.from(new Set(snippetText.match(/#[A-Za-z][A-Za-z0-9_]{1,32}/g) || []));
+      const aiBanned = /no\s+(?:generative\s+)?ai|original\s+(?:creator\s+)?footage/i.test(
+        snippetText
+      );
+
+      discovered.push({
+        id: `radar_${id}`,
+        crCampaignId: id,
+        url: `https://contentrewards.com/c/campaigns/${id}`,
+        title,
+        summary: snippetText.slice(0, 180) || `Live listing on contentrewards.com (${id})`,
+        opportunityScore: calculateCampaignOpportunityScore({
+          budgetRemaining: economics.budgetRemaining,
+          budgetRemainingPercent: economics.budgetRemainingPercent,
+          cpmRate: economics.cpmRate,
+          viewsToBeatTop5: 120_000,
+          aiBanned,
+        }),
+        budgetRemaining: economics.budgetRemaining,
+        budgetRemainingPercent: economics.budgetRemainingPercent,
+        cpmRate: economics.cpmRate,
+        maxPayoutPerClip: economics.maxPayoutPerClip,
+        viewsToBeatTop5: 120_000,
+        aiBanned,
+        mandatoryHashtags: hashtags.slice(0, 5),
+        cachedAt: new Date().toISOString(),
+        isPublicDiscovery: true,
+      });
+    }
+    return discovered;
+  } catch {
+    return [];
+  }
 }

@@ -1,11 +1,24 @@
 import { Router } from 'express';
 import multer from 'multer';
-import type { Campaign, PreflightCheckInput } from '../../shared/types';
-import { runPreflightCheck, verifyAndRankVideos } from '../../shared/engine';
-import { appendActivity, getDbSnapshot, mutateDb } from '../db';
+import type {
+  Campaign,
+  PreflightCheckInput,
+  RadarCampaign,
+} from '../../shared/types';
+import {
+  buildRadarCampaignSummary,
+  calculateCampaignOpportunityScore,
+  normalizeContentRewardsUrl,
+  runPreflightCheck,
+  verifyAndRankVideos,
+} from '../../shared/engine';
+import { appendActivity, type ClipfyDatabase, getDbSnapshot, mutateDb } from '../db';
 import { analyzeFileWithGemini, generateCopilotReply } from '../gemini';
 import { type AuthedRequest, requireAuth } from '../middleware/auth';
-import { fetchAndParseCampaign } from '../services/contentRewards';
+import {
+  discoverPublicContentRewardsCampaigns,
+  fetchAndParseCampaign,
+} from '../services/contentRewards';
 import {
   fetchManualVideoMetadata,
   runCompetitorDiscovery,
@@ -14,6 +27,27 @@ import {
 export const campaignsRouter = Router();
 export const copilotRouter = Router();
 export const activitiesRouter = Router();
+
+const CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+const lastResearchAtByUser = new Map<string, number>();
+
+export function buildDeduplicatedRadarList(db: ClipfyDatabase): RadarCampaign[] {
+  const byCrId = new Map<string, Campaign>();
+  const ordered = [...db.campaigns].sort(
+    (a, b) =>
+      Date.parse(b.cachedAt || b.updatedAt) -
+      Date.parse(a.cachedAt || a.updatedAt)
+  );
+  for (const camp of ordered) {
+    const key = camp.crCampaignId || camp.id;
+    if (!byCrId.has(key)) {
+      byCrId.set(key, camp);
+    }
+  }
+  return Array.from(byCrId.values())
+    .map(buildRadarCampaignSummary)
+    .sort((a, b) => b.opportunityScore - a.opportunityScore);
+}
 
 const uploadMemory = multer({
   storage: multer.memoryStorage(),
@@ -40,7 +74,10 @@ const ALLOWED_DOC_VIDEO_MIMES = new Map<string, string>([
   ['video/webm', 'video/webm'],
 ]);
 
-function resolveMimeType(originalName: string, incomingMime: string): string | null {
+function resolveMimeType(
+  originalName: string,
+  incomingMime: string
+): string | null {
   if (ALLOWED_DOC_VIDEO_MIMES.has(incomingMime)) {
     return ALLOWED_DOC_VIDEO_MIMES.get(incomingMime)!;
   }
@@ -71,10 +108,38 @@ campaignsRouter.get('/', (req: AuthedRequest, res) => {
   res.json({ campaigns: list });
 });
 
+// Declared BEFORE /:id so /radar is never matched as a campaign id
+campaignsRouter.get('/radar', (_req: AuthedRequest, res) => {
+  const db = getDbSnapshot();
+  res.json({ radarCampaigns: buildDeduplicatedRadarList(db) });
+});
+
+campaignsRouter.post('/radar/discover', async (_req: AuthedRequest, res) => {
+  const db = getDbSnapshot();
+  const cached = buildDeduplicatedRadarList(db);
+  const existingCrIds = new Set(cached.map((c) => c.crCampaignId));
+
+  const publicDiscovered = await discoverPublicContentRewardsCampaigns(
+    db.systemConfig
+  );
+  const merged = [
+    ...cached,
+    ...publicDiscovered.filter((item) => !existingCrIds.has(item.crCampaignId)),
+  ].sort((a, b) => b.opportunityScore - a.opportunityScore);
+
+  res.json({
+    radarCampaigns: merged,
+    discoveredNewCount: publicDiscovered.filter(
+      (item) => !existingCrIds.has(item.crCampaignId)
+    ).length,
+  });
+});
+
 campaignsRouter.get('/:id', (req: AuthedRequest, res) => {
   const db = getDbSnapshot();
   const campaign = db.campaigns.find(
-    (c) => c.id === req.params.id && (c.userId === req.user!.id || req.user!.is_admin)
+    (c) =>
+      c.id === req.params.id && (c.userId === req.user!.id || req.user!.is_admin)
   );
   if (!campaign) {
     res.status(404).json({ error: 'Campaign not found.' });
@@ -82,6 +147,65 @@ campaignsRouter.get('/:id', (req: AuthedRequest, res) => {
   }
   res.json({ campaign });
 });
+
+function applyBotUpdatesAndOverrides(params: {
+  db: ClipfyDatabase;
+  campaignRecord: Campaign;
+  scraped: Awaited<ReturnType<typeof fetchAndParseCampaign>>;
+}) {
+  const { db, campaignRecord, scraped } = params;
+
+  // Apply bot status updates back to botPool
+  if (Array.isArray(db.systemConfig.botPool) && scraped.botStatusUpdates.length > 0) {
+    for (const upd of scraped.botStatusUpdates) {
+      const target = db.systemConfig.botPool.find((b) => b.id === upd.botId);
+      if (!target) continue;
+      target.status = upd.status;
+      target.lastCheckedAt = upd.lastCheckedAt;
+      if (upd.lastError) target.lastError = upd.lastError;
+      else if (upd.status === 'active') delete target.lastError;
+      if (upd.incrementSuccess) {
+        target.successCount = (target.successCount || 0) + 1;
+      }
+    }
+    const firstActive = db.systemConfig.botPool.find((b) => b.status === 'active');
+    if (firstActive) {
+      db.systemConfig.botCookiesEncrypted = firstActive.cookiesEncrypted;
+      db.systemConfig.botCookieSummary = firstActive.cookieSummary;
+      db.systemConfig.botStatus = 'active';
+    } else if (db.systemConfig.botPool.length > 0) {
+      db.systemConfig.botStatus = 'expired';
+    }
+  }
+
+  // Inherit any admin overrides stored on other records for the same crCampaignId
+  const existingOverrideSource = db.campaigns.find(
+    (c) =>
+      c.crCampaignId === campaignRecord.crCampaignId &&
+      (c.adminPinnedNote ||
+        c.adminOverrideHashtags?.length ||
+        c.adminBudgetStatus)
+  );
+  if (existingOverrideSource) {
+    if (existingOverrideSource.adminPinnedNote) {
+      campaignRecord.adminPinnedNote = existingOverrideSource.adminPinnedNote;
+    }
+    if (existingOverrideSource.adminOverrideHashtags?.length) {
+      campaignRecord.adminOverrideHashtags = [
+        ...existingOverrideSource.adminOverrideHashtags,
+      ];
+    }
+    if (existingOverrideSource.adminBudgetStatus) {
+      campaignRecord.adminBudgetStatus = existingOverrideSource.adminBudgetStatus;
+    }
+  }
+
+  // Telemetry counter
+  if (!db.systemConfig.telemetry) {
+    db.systemConfig.telemetry = { geminiCalls: 0, crayoJobs: 0, cacheHits: 0 };
+  }
+  db.systemConfig.telemetry.geminiCalls += scraped.geminiCallCount || 0;
+}
 
 async function executeCampaignPipeline(params: {
   userId: string;
@@ -118,6 +242,16 @@ async function executeCampaignPipeline(params: {
   const status: Campaign['status'] =
     scraped.materialsLocked || hasBlockedPlatform ? 'partial' : 'done';
 
+  const nowIso = new Date().toISOString();
+  const viewsToBeatTop5 = discovery.kpis.viewsToBeat5th;
+  const opportunityScore = calculateCampaignOpportunityScore({
+    budgetRemaining: scraped.economics.budgetRemaining,
+    budgetRemainingPercent: scraped.economics.budgetRemainingPercent,
+    cpmRate: scraped.economics.cpmRate,
+    viewsToBeatTop5,
+    aiBanned: scraped.rules.aiBanned,
+  });
+
   const campaignRecord: Campaign = {
     id: params.campaignId,
     userId: params.userId,
@@ -139,10 +273,23 @@ async function executeCampaignPipeline(params: {
     platformStats: discovery.platformStats,
     videos: discovery.videos,
     kpis: discovery.kpis,
-    updatedAt: new Date().toISOString(),
+    budgetRemaining: scraped.economics.budgetRemaining,
+    budgetRemainingPercent: scraped.economics.budgetRemainingPercent,
+    cpmRate: scraped.economics.cpmRate,
+    maxPayoutPerClip: scraped.economics.maxPayoutPerClip,
+    viewsToBeatTop5,
+    opportunityScore,
+    adminPinnedNote: params.existingCampaign?.adminPinnedNote,
+    adminOverrideHashtags: params.existingCampaign?.adminOverrideHashtags,
+    adminBudgetStatus: params.existingCampaign?.adminBudgetStatus,
+    cachedAt: nowIso,
+    servedFromCache: false,
+    updatedAt: nowIso,
   };
 
   await mutateDb((db) => {
+    applyBotUpdatesAndOverrides({ db, campaignRecord, scraped });
+
     const idx = db.campaigns.findIndex((c) => c.id === campaignRecord.id);
     if (idx >= 0) {
       db.campaigns[idx] = campaignRecord;
@@ -151,7 +298,7 @@ async function executeCampaignPipeline(params: {
     }
 
     if (scraped.usedBotAutoJoin) {
-      db.systemConfig.lastBotJoinAt = new Date().toISOString();
+      db.systemConfig.lastBotJoinAt = nowIso;
       appendActivity(db, {
         userId: params.userId,
         type: 'auto_join',
@@ -187,23 +334,133 @@ async function executeCampaignPipeline(params: {
 }
 
 campaignsRouter.post('/analyze', async (req: AuthedRequest, res) => {
-  const { url } = req.body as { url?: string };
+  const { url, forceRefresh } = req.body as {
+    url?: string;
+    forceRefresh?: boolean;
+  };
   if (!url || !url.trim()) {
     res.status(400).json({ error: 'Campaign URL is required.' });
     return;
   }
 
+  let crCampaignId: string;
   try {
-    const campaignId = `camp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    crCampaignId = normalizeContentRewardsUrl(url).crCampaignId;
+  } catch (err) {
+    res.status(400).json({
+      error:
+        err instanceof Error ? err.message : 'Invalid contentrewards.com URL.',
+    });
+    return;
+  }
+
+  try {
+    const snap = getDbSnapshot();
+    const nowMs = Date.now();
+
+    // Global < 6h Cache check unless forceRefresh is requested
+    if (!forceRefresh) {
+      const freshCached = [...snap.campaigns]
+        .filter((c) => c.crCampaignId === crCampaignId)
+        .sort(
+          (a, b) =>
+            Date.parse(b.cachedAt || b.updatedAt) -
+            Date.parse(a.cachedAt || a.updatedAt)
+        )
+        .find((c) => {
+          const ts = Date.parse(c.cachedAt || c.updatedAt);
+          return Number.isFinite(ts) && nowMs - ts < CACHE_TTL_MS;
+        });
+
+      if (freshCached) {
+        const clonedId = `camp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        const nowIso = new Date().toISOString();
+        const servedCampaign = await mutateDb((db) => {
+          const existingForUser = db.campaigns.find(
+            (c) => c.userId === req.user!.id && c.crCampaignId === crCampaignId
+          );
+          const targetId = existingForUser ? existingForUser.id : clonedId;
+
+          const cloned: Campaign = {
+            ...freshCached,
+            id: targetId,
+            userId: req.user!.id,
+            videos: freshCached.videos.map((v) => ({ ...v, campaignId: targetId })),
+            servedFromCache: true,
+            diagnostics: [
+              `Served from <6h global campaign cache (0 Gemini/Apify credits spent)`,
+              ...(freshCached.diagnostics || []).filter(
+                (d) => !d.startsWith('Served from <6h global campaign cache')
+              ),
+            ],
+            updatedAt: nowIso,
+          };
+
+          const existingIdx = db.campaigns.findIndex((c) => c.id === targetId);
+          if (existingIdx >= 0) {
+            db.campaigns[existingIdx] = cloned;
+          } else {
+            db.campaigns.unshift(cloned);
+          }
+
+          if (!db.systemConfig.telemetry) {
+            db.systemConfig.telemetry = { geminiCalls: 0, crayoJobs: 0, cacheHits: 0 };
+          }
+          db.systemConfig.telemetry.cacheHits += 1;
+
+          appendActivity(db, {
+            userId: req.user!.id,
+            type: 'video_scan',
+            title: `Loaded Cached Campaign Brief (${cloned.title})`,
+            detail: 'Served from <6h global cache (0 external API credits spent).',
+            creditsDelta: 0,
+          });
+          return cloned;
+        });
+
+        res.status(201).json({ campaign: servedCampaign, cached: true });
+        return;
+      }
+    }
+
+    // Per-user cooldown check for live research calls
+    const cooldownSeconds = Math.max(
+      0,
+      Number(snap.systemConfig.researchCooldownSeconds ?? 15)
+    );
+    if (cooldownSeconds > 0) {
+      const lastRun = lastResearchAtByUser.get(req.user!.id) || 0;
+      const elapsedMs = nowMs - lastRun;
+      if (elapsedMs < cooldownSeconds * 1000) {
+        const waitSec = Math.ceil((cooldownSeconds * 1000 - elapsedMs) / 1000);
+        res.status(429).json({
+          error: `Cooldown active: wait ${waitSec}s before starting another live campaign audit.`,
+          retryAfterSeconds: waitSec,
+        });
+        return;
+      }
+    }
+
+    lastResearchAtByUser.set(req.user!.id, nowMs);
+
+    const existingForUser = snap.campaigns.find(
+      (c) => c.userId === req.user!.id && c.crCampaignId === crCampaignId
+    );
+    const campaignId =
+      existingForUser?.id ||
+      `camp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
     const campaign = await executeCampaignPipeline({
       userId: req.user!.id,
       campaignId,
       rawUrl: url,
+      existingCampaign: existingForUser,
     });
-    res.status(201).json({ campaign });
+    res.status(201).json({ campaign, cached: false });
   } catch (err) {
     res.status(400).json({
-      error: err instanceof Error ? err.message : 'Failed to analyze campaign URL.',
+      error:
+        err instanceof Error ? err.message : 'Failed to analyze campaign URL.',
     });
   }
 });
@@ -211,7 +468,7 @@ campaignsRouter.post('/analyze', async (req: AuthedRequest, res) => {
 campaignsRouter.post('/:id/rerun', async (req: AuthedRequest, res) => {
   const db = getDbSnapshot();
   const existing = db.campaigns.find(
-    (c) => c.id === req.params.id && c.userId === req.user!.id
+    (c) => c.id === req.params.id && (c.userId === req.user!.id || req.user!.is_admin)
   );
   if (!existing) {
     res.status(404).json({ error: 'Campaign not found.' });
@@ -220,7 +477,7 @@ campaignsRouter.post('/:id/rerun', async (req: AuthedRequest, res) => {
 
   try {
     const campaign = await executeCampaignPipeline({
-      userId: req.user!.id,
+      userId: existing.userId,
       campaignId: existing.id,
       rawUrl: existing.url,
       existingCampaign: existing,
@@ -228,7 +485,8 @@ campaignsRouter.post('/:id/rerun', async (req: AuthedRequest, res) => {
     res.json({ campaign });
   } catch (err) {
     res.status(400).json({
-      error: err instanceof Error ? err.message : 'Failed to re-run campaign audit.',
+      error:
+        err instanceof Error ? err.message : 'Failed to re-run campaign audit.',
     });
   }
 });
@@ -237,13 +495,19 @@ campaignsRouter.post('/:id/reverify', async (req: AuthedRequest, res) => {
   try {
     const updated = await mutateDb((db) => {
       const c = db.campaigns.find(
-        (item) => item.id === req.params.id && item.userId === req.user!.id
+        (item) =>
+          item.id === req.params.id &&
+          (item.userId === req.user!.id || req.user!.is_admin)
       );
       if (!c) throw new Error('Campaign not found.');
 
       const raw = c.videos.map(
-        ({ engagementRate: _e, verificationTier: _t, matchExplanation: _m, ...rest }) =>
-          rest
+        ({
+          engagementRate: _e,
+          verificationTier: _t,
+          matchExplanation: _m,
+          ...rest
+        }) => rest
       );
       const verified = verifyAndRankVideos(
         raw,
@@ -261,6 +525,14 @@ campaignsRouter.post('/:id/reverify', async (req: AuthedRequest, res) => {
         return s;
       });
       c.kpis = verified.kpis;
+      c.viewsToBeatTop5 = verified.kpis.viewsToBeat5th;
+      c.opportunityScore = calculateCampaignOpportunityScore({
+        budgetRemaining: c.budgetRemaining,
+        budgetRemainingPercent: c.budgetRemainingPercent,
+        cpmRate: c.cpmRate,
+        viewsToBeatTop5: c.viewsToBeatTop5,
+        aiBanned: c.rules.aiBanned,
+      });
       c.updatedAt = new Date().toISOString();
 
       appendActivity(db, {
@@ -276,7 +548,9 @@ campaignsRouter.post('/:id/reverify', async (req: AuthedRequest, res) => {
 
     res.json({ campaign: updated });
   } catch (err) {
-    res.status(404).json({ error: err instanceof Error ? err.message : 'Not found.' });
+    res
+      .status(404)
+      .json({ error: err instanceof Error ? err.message : 'Not found.' });
   }
 });
 
@@ -294,7 +568,10 @@ campaignsRouter.post('/:id/add-video', async (req: AuthedRequest, res) => {
       throw new Error('Invalid protocol');
     }
   } catch {
-    res.status(400).json({ error: 'Enter a valid http/https TikTok, YouTube Shorts, or Instagram Reel URL.' });
+    res.status(400).json({
+      error:
+        'Enter a valid http/https TikTok, YouTube Shorts, or Instagram Reel URL.',
+    });
     return;
   }
 
@@ -306,13 +583,19 @@ campaignsRouter.post('/:id/add-video', async (req: AuthedRequest, res) => {
 
     const updated = await mutateDb((db) => {
       const c = db.campaigns.find(
-        (item) => item.id === req.params.id && item.userId === req.user!.id
+        (item) =>
+          item.id === req.params.id &&
+          (item.userId === req.user!.id || req.user!.is_admin)
       );
       if (!c) throw new Error('Campaign not found.');
 
       const existingRaw = c.videos.map(
-        ({ engagementRate: _e, verificationTier: _t, matchExplanation: _m, ...rest }) =>
-          rest
+        ({
+          engagementRate: _e,
+          verificationTier: _t,
+          matchExplanation: _m,
+          ...rest
+        }) => rest
       );
       const verified = verifyAndRankVideos(
         [manualRaw, ...existingRaw],
@@ -324,6 +607,7 @@ campaignsRouter.post('/:id/add-video', async (req: AuthedRequest, res) => {
       c.videos = verified.videos;
       c.platformStats = verified.platformStats;
       c.kpis = verified.kpis;
+      c.viewsToBeatTop5 = verified.kpis.viewsToBeat5th;
       c.updatedAt = new Date().toISOString();
 
       appendActivity(db, {
@@ -339,22 +623,36 @@ campaignsRouter.post('/:id/add-video', async (req: AuthedRequest, res) => {
 
     res.json({ campaign: updated });
   } catch (err) {
-    res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to add video.' });
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Unable to add video.',
+    });
   }
 });
 
 campaignsRouter.post('/:id/preflight-check', (req: AuthedRequest, res) => {
   const db = getDbSnapshot();
   const campaign = db.campaigns.find(
-    (c) => c.id === req.params.id && (c.userId === req.user!.id || req.user!.is_admin)
+    (c) =>
+      c.id === req.params.id && (c.userId === req.user!.id || req.user!.is_admin)
   );
   if (!campaign) {
     res.status(404).json({ error: 'Campaign not found.' });
     return;
   }
 
+  const effectiveCampaign: Campaign =
+    campaign.adminOverrideHashtags && campaign.adminOverrideHashtags.length > 0
+      ? {
+          ...campaign,
+          rules: {
+            ...campaign.rules,
+            mandatoryHashtags: campaign.adminOverrideHashtags,
+          },
+        }
+      : campaign;
+
   const body = req.body as Partial<PreflightCheckInput>;
-  const result = runPreflightCheck(campaign, {
+  const result = runPreflightCheck(effectiveCampaign, {
     draftCaption: body.draftCaption || '',
     bioUrl: body.bioUrl || '',
     clipDurationSeconds: Number(body.clipDurationSeconds || 0),
@@ -380,7 +678,8 @@ copilotRouter.post('/chat', async (req: AuthedRequest, res) => {
 
   const db = getDbSnapshot();
   const campaign = campaignId
-    ? db.campaigns.find((c) => c.id === campaignId && c.userId === req.user!.id) || null
+    ? db.campaigns.find((c) => c.id === campaignId && c.userId === req.user!.id) ||
+      null
     : null;
 
   try {
@@ -389,6 +688,12 @@ copilotRouter.post('/chat', async (req: AuthedRequest, res) => {
       message: message.trim(),
       history: Array.isArray(history) ? history : [],
       highThinking: Boolean(highThinking),
+    });
+    await mutateDb((mDb) => {
+      if (!mDb.systemConfig.telemetry) {
+        mDb.systemConfig.telemetry = { geminiCalls: 0, crayoJobs: 0, cacheHits: 0 };
+      }
+      mDb.systemConfig.telemetry.geminiCalls += 1;
     });
     res.json(out);
   } catch (err) {
@@ -407,7 +712,9 @@ copilotRouter.post(
   async (req: AuthedRequest, res) => {
     const file = req.file;
     if (!file) {
-      res.status(400).json({ error: 'Attach a PDF, Word, Excel, PowerPoint, or Video file.' });
+      res
+        .status(400)
+        .json({ error: 'Attach a PDF, Word, Excel, PowerPoint, or Video file.' });
       return;
     }
 
@@ -425,7 +732,9 @@ copilotRouter.post(
 
     const db = getDbSnapshot();
     const campaign = campaignId
-      ? db.campaigns.find((c) => c.id === campaignId && c.userId === req.user!.id) || null
+      ? db.campaigns.find(
+          (c) => c.id === campaignId && c.userId === req.user!.id
+        ) || null
       : null;
 
     try {
@@ -438,6 +747,10 @@ copilotRouter.post(
       });
 
       await mutateDb((mDb) => {
+        if (!mDb.systemConfig.telemetry) {
+          mDb.systemConfig.telemetry = { geminiCalls: 0, crayoJobs: 0, cacheHits: 0 };
+        }
+        mDb.systemConfig.telemetry.geminiCalls += 1;
         appendActivity(mDb, {
           userId: req.user!.id,
           type: 'gemini_analysis',
