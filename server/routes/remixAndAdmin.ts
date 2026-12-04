@@ -160,7 +160,18 @@ remixRouter.post('/start', async (req: AuthedRequest, res) => {
   }
 
   const resolvedMp4Url = resolved.mp4Url;
-  const { caption, compliant } = buildCompliantCaption(campaign, customHook);
+
+  // Product-scoped phrase rules: use the source competitor video's caption/hashtags (when it is a
+  // known campaign video) to decide which conditional required phrases belong in the caption.
+  const normalizeUrl = (u: string) => u.trim().replace(/\/+$/, '');
+  const sourceVideo = sourceVideoUrl
+    ? campaign.videos.find((v) => normalizeUrl(v.videoUrl) === normalizeUrl(sourceVideoUrl))
+    : undefined;
+  const sourceContext = sourceVideo
+    ? `${sourceVideo.caption} ${sourceVideo.hashtags.join(' ')}`
+    : '';
+
+  const { caption, compliant } = buildCompliantCaption(campaign, customHook, sourceContext);
   const jobId = `job_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
   const { job, updatedUser } = await mutateDb((db) => {
