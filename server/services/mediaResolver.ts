@@ -1,13 +1,18 @@
 import type { Campaign, RemixJob, SystemConfig, User } from '../../shared/types';
 import {
+  cleanPhraseForCaption,
   extractInstagramEmbedMp4Url,
+  extractInstagramMetaMp4Url,
   extractInstagramShortcode,
   extractYouTubeVideoId,
+  INSTAGRAM_GRAPHQL_DOC_ID,
   isSocialWebpageUrl,
   normalizeApifyActorId,
   pickBestApifyMp4Url,
+  pickInstagramGraphqlMp4Url,
   pickProgressiveMp4FromYoutubePlayer,
   pickTikwmMp4Url,
+  selectApplicablePhrases,
 } from '../../shared/engine';
 import { decryptSecret } from '../vault';
 import { scheduleCrayoPipeline } from './crayo';
@@ -19,13 +24,23 @@ export interface ResolveMp4Result {
     | 'cached_direct'
     | 'youtubei_player'
     | 'tikwm_free'
+    | 'instagram_graphql'
     | 'instagram_embed'
+    | 'instagram_meta_proxy'
     | 'apify_downloader'
     | 'manual_required';
   reason?: string;
 }
 
+interface Mp4Hit {
+  url: string;
+  step: ResolveMp4Result['stepUsed'];
+}
+
 const DEFAULT_APIFY_EXTRACTOR_ACTOR = 'apify~social-media-video-downloader';
+
+const DESKTOP_CHROME_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 function detectPlatformFromUrl(
   videoUrl: string
@@ -47,6 +62,30 @@ function detectPlatformFromUrl(
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Resolves with the first non-null result; resolves null once every task has failed or returned null. */
+function firstHit(tasks: Promise<Mp4Hit | null>[]): Promise<Mp4Hit | null> {
+  return new Promise((resolve) => {
+    let pending = tasks.length;
+    if (pending === 0) {
+      resolve(null);
+      return;
+    }
+    const settle = () => {
+      pending -= 1;
+      if (pending === 0) resolve(null);
+    };
+    for (const task of tasks) {
+      task.then(
+        (hit) => {
+          if (hit) resolve(hit);
+          else settle();
+        },
+        () => settle()
+      );
+    }
+  });
 }
 
 async function runApifyActorForMp4(params: {
@@ -192,8 +231,7 @@ async function resolveTikTokMp4ViaTikwm(videoUrl: string): Promise<string | null
       {
         headers: {
           Accept: 'application/json',
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          'User-Agent': DESKTOP_CHROME_UA,
         },
         signal: AbortSignal.timeout(12_000),
       }
@@ -206,6 +244,61 @@ async function resolveTikTokMp4ViaTikwm(videoUrl: string): Promise<string | null
   }
 }
 
+/**
+ * Instagram resolver A: public web GraphQL (xdt_shortcode_media.video_url).
+ * The doc_id is a persisted-query id that Instagram rotates occasionally; override it with the
+ * INSTAGRAM_GRAPHQL_DOC_ID env var if it stops returning media.
+ */
+async function resolveInstagramReelMp4ViaGraphql(shortcode: string): Promise<string | null> {
+  try {
+    const docId = process.env.INSTAGRAM_GRAPHQL_DOC_ID?.trim() || INSTAGRAM_GRAPHQL_DOC_ID;
+    const lsd = 'AVqbxe3J_YA';
+    const body = new URLSearchParams({
+      av: '0',
+      __d: 'www',
+      __user: '0',
+      __a: '1',
+      __req: '3',
+      dpr: '2',
+      __ccg: 'UNKNOWN',
+      __comet_req: '7',
+      lsd,
+      jazoest: '2957',
+      fb_api_caller_class: 'RelayModern',
+      fb_api_req_friendly_name: 'PolarisPostActionLoadPostQueryQuery',
+      variables: JSON.stringify({ shortcode }),
+      server_timestamps: 'true',
+      doc_id: docId,
+    });
+
+    const resp = await fetch('https://www.instagram.com/api/graphql', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: '*/*',
+        'Accept-Language': 'en-US,en;q=0.9',
+        'User-Agent': DESKTOP_CHROME_UA,
+        'X-IG-App-ID': '936619743392459',
+        'X-FB-LSD': lsd,
+        'X-ASBD-ID': '129477',
+        'Sec-Fetch-Site': 'same-origin',
+        Origin: 'https://www.instagram.com',
+        Referer: `https://www.instagram.com/reel/${shortcode}/`,
+      },
+      body: body.toString(),
+      signal: AbortSignal.timeout(12_000),
+    });
+    if (!resp.ok) return null;
+
+    const text = await resp.text();
+    const json = JSON.parse(text.replace(/^for\s*\(;;\);/, '')) as unknown;
+    return pickInstagramGraphqlMp4Url(json);
+  } catch {
+    return null;
+  }
+}
+
+/** Instagram resolver B: /reel/{shortcode}/embed/captioned/ scrape (existing free method). */
 async function resolveInstagramReelMp4ViaEmbed(videoUrl: string): Promise<string | null> {
   const shortcode = extractInstagramShortcode(videoUrl);
   if (!shortcode) return null;
@@ -222,8 +315,7 @@ async function resolveInstagramReelMp4ViaEmbed(videoUrl: string): Promise<string
           Accept:
             'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
           'Accept-Language': 'en-US,en;q=0.9',
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          'User-Agent': DESKTOP_CHROME_UA,
         },
         redirect: 'follow',
         signal: AbortSignal.timeout(12_000),
@@ -238,6 +330,54 @@ async function resolveInstagramReelMp4ViaEmbed(videoUrl: string): Promise<string
   }
 
   return null;
+}
+
+/** Instagram resolver C: Meta og:video / twitter:player:stream tags served to link-preview bots by ddinstagram.com. */
+async function resolveInstagramReelMp4ViaMetaProxy(shortcode: string): Promise<string | null> {
+  const pageUrl = `https://www.ddinstagram.com/reel/${shortcode}/`;
+  const botAgents = ['TelegramBot (like TwitterBot)', 'Twitterbot/1.0'];
+
+  for (const userAgent of botAgents) {
+    try {
+      const resp = await fetch(pageUrl, {
+        headers: {
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+          'User-Agent': userAgent,
+        },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!resp.ok) continue;
+      const html = await resp.text();
+      const extracted = extractInstagramMetaMp4Url(html, resp.url || pageUrl);
+      if (extracted) return extracted;
+    } catch {
+      // Try next bot user-agent
+    }
+  }
+
+  return null;
+}
+
+/** Races all free Instagram resolvers in parallel and returns the first working stream. */
+async function resolveInstagramReelMp4(videoUrl: string): Promise<Mp4Hit | null> {
+  const shortcode = extractInstagramShortcode(videoUrl);
+  if (!shortcode) return null;
+
+  const run = async (
+    step: Mp4Hit['step'],
+    fn: () => Promise<string | null>
+  ): Promise<Mp4Hit | null> => {
+    const url = await fn();
+    return url ? { url, step } : null;
+  };
+
+  return firstHit([
+    run('instagram_graphql', () => resolveInstagramReelMp4ViaGraphql(shortcode)),
+    run('instagram_embed', () => resolveInstagramReelMp4ViaEmbed(videoUrl)),
+    run('instagram_meta_proxy', () => resolveInstagramReelMp4ViaMetaProxy(shortcode)),
+  ]);
 }
 
 export async function resolveVideoMp4Pipeline(params: {
@@ -299,14 +439,14 @@ export async function resolveVideoMp4Pipeline(params: {
     }
   }
 
-  // B3: Instagram Reels via /reel/{shortcode}/embed/captioned/
+  // B3: Instagram Reels — public GraphQL, embed scrape, and ddinstagram OpenGraph proxy (raced in parallel)
   if (platform === 'Instagram Reels' || extractInstagramShortcode(sourceUrl)) {
-    const igMp4 = await resolveInstagramReelMp4ViaEmbed(sourceUrl);
-    if (igMp4) {
+    const igHit = await resolveInstagramReelMp4(sourceUrl);
+    if (igHit) {
       return {
         resolved: true,
-        mp4Url: igMp4,
-        stepUsed: 'instagram_embed',
+        mp4Url: igHit.url,
+        stepUsed: igHit.step,
       };
     }
   }
@@ -403,7 +543,16 @@ export async function resolveVideoMp4Pipeline(params: {
   };
 }
 
-export function buildCompliantCaption(campaign: Campaign, customHook?: string): {
+/**
+ * Builds the brief-compliant caption for a remix.
+ * Product-scoped phrases (appliesWhenKeywords) are only appended when the custom hook or the
+ * source video's caption/hashtags (sourceContext) mention that product.
+ */
+export function buildCompliantCaption(
+  campaign: Campaign,
+  customHook?: string,
+  sourceContext?: string
+): {
   caption: string;
   compliant: boolean;
 } {
@@ -414,8 +563,12 @@ export function buildCompliantCaption(campaign: Campaign, customHook?: string): 
     parts.push(`Wait until you hear the ending on this ${campaign.title} clip`);
   }
 
-  for (const phrase of campaign.rules.requiredPhrases) {
-    const clean = phrase.text.replace(/["“'”]/g, '').trim();
+  const applicabilityText = [customHook || '', sourceContext || ''].join(' ');
+  for (const phrase of selectApplicablePhrases(
+    campaign.rules.requiredPhrases,
+    applicabilityText
+  )) {
+    const clean = cleanPhraseForCaption(phrase.text);
     if (clean) parts.push(clean);
   }
 
@@ -451,4 +604,4 @@ export function scheduleCrayoJobExecution(params: {
     customHook: params.customHook,
     generatedCaption: params.generatedCaption,
   });
-}
+    }
